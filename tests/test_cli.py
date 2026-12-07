@@ -8,12 +8,13 @@ any network call).
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 
 import pytest
 from click.testing import CliRunner
 
+from aqara_cli import api
 from aqara_cli.main import cli
-
 
 EXPECTED_COMMANDS = {
     "auth",
@@ -102,7 +103,7 @@ def test_room_create_rejects_empty_name() -> None:
     assert "must not be empty" in result.output
 
 
-def test_rename_dry_run_does_not_touch_network() -> None:
+def test_rename_dry_run_does_not_touch_network(no_network) -> None:
     """Dry-run must construct its preview without calling the API."""
     result = CliRunner().invoke(
         cli, ["rename", "lumi.test", "New Name", "--dry-run"]
@@ -115,7 +116,7 @@ def test_rename_dry_run_does_not_touch_network() -> None:
     assert payload["would_send"]["intent"] == "config.device.name"
 
 
-def test_move_dry_run_does_not_touch_network() -> None:
+def test_move_dry_run_does_not_touch_network(no_network) -> None:
     result = CliRunner().invoke(
         cli, ["move", "lumi.test", "real2.foo", "--dry-run"]
     )
@@ -130,7 +131,7 @@ def test_move_dry_run_does_not_touch_network() -> None:
     }
 
 
-def test_room_create_dry_run() -> None:
+def test_room_create_dry_run(no_network) -> None:
     result = CliRunner().invoke(
         cli,
         ["room", "create", "Mudroom", "--home", "real1.foo", "--dry-run"],
@@ -144,7 +145,7 @@ def test_room_create_dry_run() -> None:
     }
 
 
-def test_room_delete_dry_run_uses_singular_positionId() -> None:
+def test_room_delete_dry_run_uses_singular_positionId(no_network) -> None:
     """`positionIds: [list]` returns 302 from the API — we must use singular."""
     result = CliRunner().invoke(
         cli, ["room", "delete", "real2.foo", "--dry-run"]
@@ -159,3 +160,43 @@ def test_call_rejects_malformed_data() -> None:
     result = CliRunner().invoke(cli, ["call", "query.position.info", "--data", "{not json"])
     assert result.exit_code != 0
     assert "valid JSON" in result.output
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    request = Mock(return_value={"code": 0})
+    monkeypatch.setattr(api, "call", request)
+    yield request
+    request.assert_not_called()
+
+
+def test_room_rename_dry_run(no_network):
+    result = CliRunner().invoke(cli, ["room", "rename", "room.test", "Test", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["dry_run"] is True
+
+
+@pytest.mark.parametrize("responses", [
+    [{"code": 0}],
+    [{"code": 108}, {"code": 0, "result": {"accessToken": "synthetic"}}, {"code": 0}],
+    [{"code": 108}, {"code": 1, "message": "synthetic failure"}],
+])
+def test_verbose_call_keeps_stdout_json(monkeypatch, tmp_path, responses):
+    from io import BytesIO
+
+    from aqara_cli import config
+
+    monkeypatch.setattr(config, "CREDENTIALS_FILE", tmp_path / "credentials.json")
+    monkeypatch.setattr(api, "_load_env", lambda: {
+        "AQARA_OPEN_APP_ID": "synthetic",
+        "AQARA_OPEN_APP_KEY": "synthetic",
+        "AQARA_OPEN_KEY_ID": "synthetic",
+        "AQARA_OPEN_REFRESH_TOKEN": "synthetic",
+    })
+    pending = iter(responses)
+    monkeypatch.setattr(api, "urlopen", lambda *a, **kw: BytesIO(json.dumps(next(pending)).encode()))
+    result = CliRunner().invoke(cli, ["call", "query.test", "--verbose"])
+    assert result.exit_code == 0, result.output
+    expected = responses[0] if len(responses) == 2 else responses[-1]
+    assert json.loads(result.stdout) == expected
+    assert "POST " in result.stderr

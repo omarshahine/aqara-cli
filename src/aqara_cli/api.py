@@ -38,10 +38,10 @@ import hashlib
 import json
 import os
 import secrets as _secrets
+import sys
 import time
 from typing import Any
 from urllib.request import Request, urlopen
-
 
 REGION_DOMAINS = {
     "usa": "open-usa.aqara.com",
@@ -170,7 +170,8 @@ def _raw_call(
             f"POST {url}\n"
             f"  intent={intent}  data={data}\n"
             f"  app_id={app_id}  key_id={key_id}  ts={ts}  "
-            f"has_token={bool(access_token)}"
+            f"has_token={bool(access_token)}",
+            file=sys.stderr,
         )
 
     req = Request(url, data=body_bytes, headers=headers, method="POST")
@@ -269,12 +270,12 @@ def call(
 
     if _retry and _is_token_expired(resp) and env.get("AQARA_OPEN_REFRESH_TOKEN"):
         if verbose:
-            print(f"  token expired (code={resp.get('code')}); refreshing...")
+            print(f"  token expired (code={resp.get('code')}); refreshing...", file=sys.stderr)
         try:
             refresh_access_token(verbose=verbose)
         except AqaraError as exc:
             if verbose:
-                print(f"  refresh failed: {exc}")
+                print(f"  refresh failed: {exc}", file=sys.stderr)
             return resp
         return call(intent, data, verbose=verbose, _retry=False)
 
