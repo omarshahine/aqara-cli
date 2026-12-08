@@ -31,4 +31,7 @@ def update_formula(path: Path, repository: str, url: str, sha256: str) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 5:
+        print("Usage: update_formula.py PATH REPOSITORY URL SHA256", file=sys.stderr)
+        sys.exit(2)
     update_formula(Path(sys.argv[1]), *sys.argv[2:])

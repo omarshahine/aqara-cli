@@ -187,6 +187,8 @@ def test_verbose_call_keeps_stdout_json(monkeypatch, tmp_path, responses):
     from aqara_cli import config
 
     monkeypatch.setattr(config, "CREDENTIALS_FILE", tmp_path / "credentials.json")
+    monkeypatch.setenv("AQARA_OPEN_ACCESS_TOKEN", "synthetic")
+    monkeypatch.setenv("AQARA_OPEN_REFRESH_TOKEN", "synthetic")
     monkeypatch.setattr(api, "_load_env", lambda: {
         "AQARA_OPEN_APP_ID": "synthetic",
         "AQARA_OPEN_APP_KEY": "synthetic",
