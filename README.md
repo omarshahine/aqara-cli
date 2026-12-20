@@ -199,8 +199,9 @@ This writes a launchd plist at
 the 30-day refresh window). Logs land at
 `~/Library/Logs/aqara-cli/refresh.log` with mode `0600`. Each new line records
 the timestamp, outcome, and expiry or a safe error code and message. When
-upgrading from an older version, treat existing logs as sensitive. They may
-contain earlier tokens. `aqara auth status` only displays the new summaries.
+upgrading from an older version, reinstalling the refresher or running
+`aqara refresh` on macOS removes legacy log entries that could contain
+earlier tokens. `aqara auth status` shows only current-format summaries.
 
 Check on it any time:
 
@@ -258,11 +259,11 @@ For any intent the CLI doesn't wrap yet:
 
 ```bash
 aqara call query.position.info --data '{"pageNum":1,"pageSize":50}'
-aqara call config.auth.refreshToken
 aqara call -v query.device.subInfo --data '{"did":"lumi.example1234abcd"}'
 ```
 
-Pass `-v` to print the outbound request with credentials redacted.
+Pass `-v` to print the outbound request with credentials redacted. Use
+`aqara refresh` for `config.auth.refreshToken` so the rotated pair is saved.
 
 ## Verified intent quirks
 

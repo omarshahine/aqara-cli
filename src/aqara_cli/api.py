@@ -90,6 +90,13 @@ class AqaraError(RuntimeError):
         self.code = code if type(code) is int else None
 
 
+class AqaraHTTPError(AqaraError):
+    summary = "Aqara HTTP request failed"
+
+    def __init__(self, status: int):
+        super().__init__(f"{self.summary} (HTTP {status})", code=status)
+
+
 def _load_env() -> dict[str, str]:
     """Prefer a persisted token pair and keep environment precedence for app settings."""
     from . import config as _config
@@ -183,7 +190,7 @@ def _raw_call(
         with urlopen(req, timeout=15) as resp:
             payload = json.loads(resp.read())
     except HTTPError as exc:
-        raise AqaraError("Aqara HTTP request failed", code=exc.code) from None
+        raise AqaraHTTPError(exc.code) from None
     except OSError:
         raise AqaraError("could not reach Aqara") from None
     except (ValueError, UnicodeError):

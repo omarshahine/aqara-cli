@@ -455,8 +455,9 @@ def call(intent, data_json, verbose):
 
     Examples:
         aqara call query.position.info --data '{"pageNum":1,"pageSize":50}'
-        aqara call config.auth.refreshToken
     """
+    if intent.strip().casefold() == "config.auth.refreshtoken":
+        raise click.ClickException("Use `aqara refresh` to rotate and save your tokens.")
     try:
         data = json.loads(data_json)
     except json.JSONDecodeError as exc:
@@ -575,6 +576,7 @@ def auth_get_token(account, auth_code, account_type, no_save):
     Example:
         aqara auth get-token you@example.com 123456
     """
+    redaction.remember(auth_code, private=True)
     resp = api.exchange_auth_code(account, auth_code, account_type=account_type)
     _finish_token_exchange(resp.get("result"), no_save=no_save, account=account)
 
@@ -603,7 +605,8 @@ def _finish_token_exchange(result, *, no_save, **metadata):
         "open_id": open_id,
         "saved_to_credentials_file": not no_save,
         "next": (
-            "Export AQARA_OPEN_ACCESS_TOKEN and AQARA_OPEN_REFRESH_TOKEN if needed."
+            "Export AQARA_OPEN_ACCESS_TOKEN and AQARA_OPEN_REFRESH_TOKEN if needed. "
+            "A complete token pair in credentials.json takes precedence over exported tokens."
             if no_save else
             "Run `aqara auth install-refresher` to keep tokens fresh automatically."
         ),
@@ -655,6 +658,7 @@ def auth_browser_flow(port, no_save, no_browser):
     import secrets as _secrets
     import urllib.parse
     import webbrowser
+    from urllib.error import HTTPError
     from urllib.request import Request, urlopen
 
     env = api._load_env()
@@ -744,6 +748,7 @@ def auth_browser_flow(port, no_save, no_browser):
     if not code:
         raise click.ClickException("no code captured from the callback")
 
+    redaction.remember(code, private=True)
     click.echo("Exchanging the authorization code for tokens...", err=True)
 
     token_url = f"https://{domain}/v3.0/open/access_token"
@@ -763,6 +768,8 @@ def auth_browser_flow(port, no_save, no_browser):
     try:
         with urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read())
+    except HTTPError as exc:
+        raise api.AqaraHTTPError(exc.code) from None
     except OSError:
         raise click.ClickException("Aqara token exchange request failed.") from None
     except ValueError:
@@ -778,8 +785,9 @@ def _refresh_log_path():
     return Path.home() / "Library" / "Logs" / "aqara-cli" / "refresh.log"
 
 
-def _protect_refresh_log(path, *, create=False):
-    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+def _protect_refresh_log(path, *, create=False, scrub=False):
+    access = os.O_RDWR if scrub else os.O_WRONLY
+    flags = access | os.O_NOFOLLOW | os.O_NONBLOCK
     if create:
         flags |= os.O_CREAT
     try:
@@ -790,6 +798,8 @@ def _protect_refresh_log(path, *, create=False):
         return
     try:
         os.fchmod(fd, 0o600)
+        if scrub:
+            _scrub_refresh_log(fd)
     finally:
         os.close(fd)
 
@@ -840,7 +850,7 @@ def auth_install_refresher(interval_days, label):
 
     log_file = _refresh_log_path()
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    _protect_refresh_log(log_file, create=True)
+    _protect_refresh_log(log_file, create=True, scrub=True)
 
     plist_dir = Path.home() / "Library" / "LaunchAgents"
     plist_dir.mkdir(parents=True, exist_ok=True)
@@ -967,7 +977,7 @@ _REFRESH_MESSAGES = {
     "no refresh token configured",
     "missing Aqara developer app credentials",
     "unknown Aqara region",
-    "Aqara HTTP request failed",
+    api.AqaraHTTPError.summary,
     "could not reach Aqara",
     "Aqara returned an invalid JSON response",
     "Aqara returned an unexpected response",
@@ -978,32 +988,59 @@ _REFRESH_MESSAGES = {
 }
 
 
+def _parse_refresh_summary(line):
+    """Accept only the keys and values emitted by the safe refresh command."""
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    timestamp = record.get("timestamp")
+    if not isinstance(timestamp, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00", timestamp
+    ):
+        return None
+    if record.get("refreshed") is True:
+        if set(record) == {"timestamp", "refreshed", "expires_in"}:
+            if type(record["expires_in"]) in (int, type(None)):
+                return record
+    if record.get("refreshed") is False:
+        if set(record) == {"timestamp", "refreshed", "error_code", "error_message"}:
+            message = record["error_message"]
+            if type(record["error_code"]) in (int, type(None)):
+                if isinstance(message, str) and message in _REFRESH_MESSAGES:
+                    return record
+    return None
+
+
+def _scrub_refresh_log(fd):
+    """Remove legacy data in place, including from launchd's open log file."""
+    import fcntl
+
+    with os.fdopen(fd, "r+b", closefd=False) as log:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            lines = log.readlines()
+            summaries = [line for line in lines if _parse_refresh_summary(line) is not None]
+            if len(summaries) != len(lines):
+                log.seek(0)
+                for line in summaries:
+                    log.write(line.rstrip(b"\r\n") + b"\n")
+                log.truncate()
+                log.flush()
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def _safe_refresh_tail(lines):
-    """Read only current-format summaries. Legacy logs can contain rotated keys."""
     from collections import deque
 
-    tail = deque(maxlen=20)
-    for line in lines:
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(record, dict):
-            continue
-        timestamp = record.get("timestamp")
-        if not isinstance(timestamp, str) or not re.fullmatch(
-            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00", timestamp
-        ):
-            continue
-        if record.get("refreshed") is True and type(record.get("expires_in")) in (int, type(None)):
-            if set(record) == {"timestamp", "refreshed", "expires_in"}:
-                tail.append(redaction.dumps(record))
-        if record.get("refreshed") is False and type(record.get("error_code")) in (int, type(None)):
-            if set(record) == {"timestamp", "refreshed", "error_code", "error_message"}:
-                message = record["error_message"]
-                if isinstance(message, str) and message in _REFRESH_MESSAGES:
-                    tail.append(redaction.dumps(record))
-    return tail
+    return deque(
+        (redaction.dumps(record) for line in lines
+         if (record := _parse_refresh_summary(line)) is not None),
+        maxlen=20,
+    )
 
 
 @cli.command()
@@ -1013,10 +1050,13 @@ def refresh(verbose):
     record = {"timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     try:
         if sys.platform == "darwin":
-            _protect_refresh_log(_refresh_log_path())
+            _protect_refresh_log(_refresh_log_path(), scrub=True)
         resp = api.refresh_access_token(verbose=verbose)
     except Exception as exc:
-        message = str(exc) if isinstance(exc, api.AqaraError) else "refresh failed"
+        if isinstance(exc, api.AqaraHTTPError):
+            message = exc.summary
+        else:
+            message = str(exc) if isinstance(exc, api.AqaraError) else "refresh failed"
         _json({
             **record,
             "refreshed": False,

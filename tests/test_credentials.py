@@ -53,6 +53,7 @@ def test_get_token(monkeypatch, fake_app, no_save):
     payload = json.loads(result.stdout)
     if no_save:
         assert "Warning" in result.stderr
+        assert "credentials.json takes precedence" in payload["next"]
         assert payload.pop("access_token") == NEW_ACCESS
         assert payload.pop("refresh_token") == NEW_REFRESH
         assert not config.CREDENTIALS_FILE.exists()
@@ -198,6 +199,7 @@ def test_launchd_log_only_has_summary(monkeypatch, tmp_path, fake_app, payload, 
     plist = plistlib.loads(Path(json.loads(installed.stdout)["plist_path"]).read_bytes())
     assert plist["StandardOutPath"] == plist["StandardErrorPath"] == str(log_file)
     assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+    assert log_file.read_text() == ""
 
     respond(monkeypatch, payload)
     refreshed = CliRunner().invoke(cli, plist["ProgramArguments"][1:])
@@ -281,3 +283,88 @@ def test_explicit_token_output_cannot_export_app_key_or_signature(monkeypatch, f
     result = CliRunner().invoke(cli, ["auth", "get-token", "example-account", "code", "--no-save"])
     assert result.exit_code == 0, result.output
     assert_clean(result.output)
+
+
+@pytest.mark.parametrize("intent", ["config.auth.refreshToken", "Config.Auth.RefreshToken"])
+def test_raw_refresh_refuses_to_rotate_without_saving(intent):
+    result = CliRunner().invoke(cli, ["call", intent])
+    assert result.exit_code == 1
+    assert "Use `aqara refresh`" in result.stderr
+    assert not config.CREDENTIALS_FILE.exists()
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_info_uses_booleans_for_presence(monkeypatch, configured):
+    if configured:
+        config.update_credentials(
+            app_id="example-app", key_id="example-key-id", app_key=APP_KEY,
+            access_token=OLD_ACCESS, refresh_token=OLD_REFRESH,
+        )
+        respond(monkeypatch, {"code": 0})
+    result = CliRunner().invoke(cli, ["info"])
+    assert result.exit_code == 0, result.output
+    presence = json.loads(result.stdout)["credentials_present"]
+    assert set(presence) == set(api.ENV_KEYS)
+    for key in ("AQARA_OPEN_APP_KEY", "AQARA_OPEN_ACCESS_TOKEN", "AQARA_OPEN_REFRESH_TOKEN"):
+        assert presence[key] is configured
+    assert_clean(result.output)
+
+
+def test_raw_get_token_redacts_auth_code(monkeypatch, fake_app):
+    auth_code = "example-verification-code"
+
+    def request(req, **kwargs):
+        body = json.loads(req.data)
+        assert body["data"]["authCode"] == auth_code
+        return BytesIO(json.dumps({"code": 0, "message": f"echo {auth_code}", "result": PAIR}).encode())
+
+    monkeypatch.setattr(api, "urlopen", request)
+    result = CliRunner().invoke(cli, [
+        "call", "config.auth.getToken", "-v", "--data", json.dumps({"authCode": auth_code}),
+    ])
+    assert result.exit_code == 0, result.output
+    assert auth_code not in result.output
+    assert "[redacted]" in result.stderr
+    assert_clean(result.output)
+
+
+def test_http_status_is_visible_without_http_reason(monkeypatch, fake_app):
+    from urllib.error import HTTPError
+
+    def fail(req, **kwargs):
+        raise HTTPError(req.full_url, 503, " ".join(SECRETS), {}, None)
+
+    monkeypatch.setattr(api, "urlopen", fail)
+    result = CliRunner().invoke(cli, ["call", "example.intent"])
+    assert result.exit_code == 1
+    assert "HTTP 503" in result.stderr
+    assert_clean(result.output)
+    refresh_result = CliRunner().invoke(cli, ["refresh"])
+    assert refresh_result.exit_code == 1
+    summary = json.loads(refresh_result.stdout)
+    assert summary["error_code"] == 503
+    assert summary["error_message"] == api.AqaraHTTPError.summary
+    assert_clean(refresh_result.output)
+
+
+def test_first_safe_refresh_scrubs_legacy_log_and_retains_safe_records(monkeypatch, tmp_path, fake_app):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("sys.platform", "darwin")
+    log_file = tmp_path / "Library/Logs/aqara-cli/refresh.log"
+    log_file.parent.mkdir(parents=True)
+    old_summary = {"timestamp": "2026-12-20T12:00:00+00:00", "refreshed": True, "expires_in": 3600}
+    log_file.write_text(json.dumps(PAIR, indent=2) + "\n" + json.dumps(old_summary) + "\n")
+    log_file.chmod(0o644)
+    respond(monkeypatch, {"code": 0, "result": PAIR})
+
+    with log_file.open("a") as launchd_output:
+        result = CliRunner().invoke(cli, ["refresh"])
+        assert result.exit_code == 0, result.output
+        launchd_output.write(result.stdout)
+
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+    log_text = log_file.read_text()
+    assert_clean(log_text)
+    assert [json.loads(line) for line in log_text.splitlines()] == [
+        old_summary, json.loads(result.stdout),
+    ]

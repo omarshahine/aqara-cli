@@ -10,10 +10,10 @@ MASK = "[redacted]"
 _TOKEN_KEYS = {
     "accesstoken", "refreshtoken", "aqaraopenaccesstoken", "aqaraopenrefreshtoken",
 }
-_PRIVATE_KEYS = {"appkey", "clientsecret", "sign", "signature", "aqaraopenappkey"}
+_PRIVATE_KEYS = {"appkey", "clientsecret", "sign", "signature", "aqaraopenappkey", "authcode"}
 _INLINE = re.compile(
     r"""(?i)(?<![\w-])(?P<key>access[_-]?token|refresh[_-]?token|app[_-]?key|"""
-    r"""client[_-]?secret|signature|sign)["']?\s*[:=]\s*"""
+    r"""client[_-]?secret|auth[_-]?code|signature|sign)["']?\s*[:=]\s*"""
     r"""(?:"([^"]*)"|'([^']*)'|([^\s,;>&}\]]+))"""
 )
 _known: ContextVar[dict[str, bool] | None] = ContextVar("known_credentials", default=None)
@@ -82,7 +82,10 @@ def redact(value):
 def _redact(value):
     if isinstance(value, dict):
         return {
-            redact_text(str(key)): MASK if secret_key(str(key)) and item is not None else _redact(item)
+            redact_text(str(key)): (
+                MASK if secret_key(str(key)) and item is not None and not isinstance(item, bool)
+                else _redact(item)
+            )
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
