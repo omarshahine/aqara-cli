@@ -194,6 +194,7 @@ def test_launchd_log_only_has_summary(monkeypatch, tmp_path, fake_app, payload, 
     log_file.parent.mkdir(parents=True)
     log_file.write_text(json.dumps({"response": PAIR}, indent=2) + "\n")
     log_file.chmod(0o644)
+    config.update_credentials(access_token=OLD_ACCESS, refresh_token=OLD_REFRESH)
     installed = CliRunner().invoke(cli, ["auth", "install-refresher"])
     assert installed.exit_code == 0, installed.output
     plist = plistlib.loads(Path(json.loads(installed.stdout)["plist_path"]).read_bytes())
@@ -456,11 +457,24 @@ def test_access_only_first_bootstrap_requires_reauthorization_for_refresher(monk
     assert payload["access_token_active"] is True
     assert payload["refresh_token_saved"] is False
     next_step = payload["next"]
-    assert "Sign in again with `aqara auth browser-flow`" in next_step
+    assert "or sign in again with `aqara auth browser-flow`" in next_step
     assert "install-refresher" not in next_step
 
     install = CliRunner().invoke(cli, ["auth", "install-refresher"])
     assert install.exit_code == 1
     assert install.stderr.strip() == f"Error: {next_step}"
+    assert not _refresh_log_path().exists()
+    assert not (Path.home() / "Library" / "LaunchAgents").exists()
+
+
+def test_install_refresher_rejects_shell_only_refresh_token(monkeypatch, fake_app):
+    monkeypatch.setattr("sys.platform", "darwin")
+
+    result = CliRunner().invoke(cli, ["auth", "install-refresher"])
+
+    assert result.exit_code == 1
+    assert "No refresh token is saved in credentials.json" in result.stderr
+    assert "aqara auth get-token" in result.stderr
+    assert_clean(result.output)
     assert not _refresh_log_path().exists()
     assert not (Path.home() / "Library" / "LaunchAgents").exists()

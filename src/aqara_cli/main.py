@@ -15,8 +15,9 @@ from . import api, config, redaction
 
 
 _REFRESH_REAUTHORIZATION = (
-    "No refresh token is configured. Sign in again with `aqara auth browser-flow` "
-    "to obtain a refresh token."
+    "No refresh token is saved in credentials.json. Save the pair with "
+    "`aqara auth get-token` without `--no-save`, or sign in again with "
+    "`aqara auth browser-flow`."
 )
 
 
@@ -612,6 +613,7 @@ def _finish_token_exchange(result, *, no_save, **metadata):
             open_id=open_id,
         )
         effective = api._load_env()
+        saved_refresh_token = config.load_credentials().get("refresh_token")
         access_token_active = effective.get("AQARA_OPEN_ACCESS_TOKEN") == access_token
         metadata["access_token_active"] = access_token_active
         if not access_token_active:
@@ -620,9 +622,9 @@ def _finish_token_exchange(result, *, no_save, **metadata):
                 "has no complete token pair. Run "
                 "`unset AQARA_OPEN_ACCESS_TOKEN aqara_open_access_token` to use the saved access token."
             )
-            if not effective.get("AQARA_OPEN_REFRESH_TOKEN"):
+            if not saved_refresh_token:
                 next_step += " " + _REFRESH_REAUTHORIZATION
-        elif effective.get("AQARA_OPEN_REFRESH_TOKEN"):
+        elif saved_refresh_token:
             next_step = "Run `aqara auth install-refresher` to keep tokens fresh automatically."
         else:
             next_step = _REFRESH_REAUTHORIZATION
@@ -863,7 +865,7 @@ def auth_install_refresher(interval_days, label):
             "`aqara refresh`."
         )
 
-    if not api._load_env().get("AQARA_OPEN_REFRESH_TOKEN"):
+    if not config.load_credentials().get("refresh_token"):
         raise click.ClickException(_REFRESH_REAUTHORIZATION)
 
     aqara_path = shutil.which("aqara")
