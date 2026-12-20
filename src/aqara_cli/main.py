@@ -14,6 +14,12 @@ import click
 from . import api, config, redaction
 
 
+_REFRESH_REAUTHORIZATION = (
+    "No refresh token is configured. Sign in again with `aqara auth browser-flow` "
+    "to obtain a refresh token."
+)
+
+
 class SafeGroup(click.Group):
     def main(self, args=None, *positional, **kwargs):
         # Click formats usage errors outside invoke(), so keep the redaction
@@ -605,16 +611,21 @@ def _finish_token_exchange(result, *, no_save, **metadata):
             refresh_token=refresh_token,
             open_id=open_id,
         )
-        access_token_active = api._load_env().get("AQARA_OPEN_ACCESS_TOKEN") == access_token
+        effective = api._load_env()
+        access_token_active = effective.get("AQARA_OPEN_ACCESS_TOKEN") == access_token
         metadata["access_token_active"] = access_token_active
-        if access_token_active:
-            next_step = "Run `aqara auth install-refresher` to keep tokens fresh automatically."
-        else:
+        if not access_token_active:
             next_step = (
                 "The exported access token still takes precedence because credentials.json "
                 "has no complete token pair. Run "
                 "`unset AQARA_OPEN_ACCESS_TOKEN aqara_open_access_token` to use the saved access token."
             )
+            if not effective.get("AQARA_OPEN_REFRESH_TOKEN"):
+                next_step += " " + _REFRESH_REAUTHORIZATION
+        elif effective.get("AQARA_OPEN_REFRESH_TOKEN"):
+            next_step = "Run `aqara auth install-refresher` to keep tokens fresh automatically."
+        else:
+            next_step = _REFRESH_REAUTHORIZATION
     _token_output({
         **metadata,
         "expires_in": expires_in,
@@ -851,6 +862,9 @@ def auth_install_refresher(interval_days, label):
             "a systemd timer; on other systems, use cron. Both should call "
             "`aqara refresh`."
         )
+
+    if not api._load_env().get("AQARA_OPEN_REFRESH_TOKEN"):
+        raise click.ClickException(_REFRESH_REAUTHORIZATION)
 
     aqara_path = shutil.which("aqara")
     if not aqara_path:

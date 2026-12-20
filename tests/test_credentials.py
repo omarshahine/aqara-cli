@@ -441,3 +441,26 @@ def test_numeric_auth_code_is_redacted_in_response_echoes(monkeypatch, fake_app)
     assert payload["authCode"] == payload["numeric_echo"] == "[redacted]"
     assert payload["text_echo"] == "echo [redacted]"
     assert str(code) not in result.output
+
+
+def test_access_only_first_bootstrap_requires_reauthorization_for_refresher(monkeypatch, fake_app):
+    monkeypatch.delenv("AQARA_OPEN_ACCESS_TOKEN")
+    monkeypatch.delenv("AQARA_OPEN_REFRESH_TOKEN")
+    monkeypatch.setattr("sys.platform", "darwin")
+    respond(monkeypatch, {"code": 0, "result": {"accessToken": NEW_ACCESS}})
+
+    result = CliRunner().invoke(cli, ["auth", "get-token", "example-account", "example-code"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["access_token_active"] is True
+    assert payload["refresh_token_saved"] is False
+    next_step = payload["next"]
+    assert "Sign in again with `aqara auth browser-flow`" in next_step
+    assert "install-refresher" not in next_step
+
+    install = CliRunner().invoke(cli, ["auth", "install-refresher"])
+    assert install.exit_code == 1
+    assert install.stderr.strip() == f"Error: {next_step}"
+    assert not _refresh_log_path().exists()
+    assert not (Path.home() / "Library" / "LaunchAgents").exists()
