@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-20
+
+- Redact credentials in command output, API errors, and verbose diagnostics.
+  Token bootstrap prints credentials only with explicit `--no-save`.
+- Refresh now logs a timestamped status summary and uses a mode `0600`
+  launchd log. Auth status omits legacy log records.
+- Read app keys from stdin with `auth set-app --app-key-stdin` or from
+  `AQARA_OPEN_APP_KEY`.
+- Prefer a stored token pair over shell exports and persist refreshed tokens.
+
 ## [0.3.0] - 2026-05-26
 
 ### Added

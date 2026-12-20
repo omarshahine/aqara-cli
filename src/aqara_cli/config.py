@@ -4,13 +4,11 @@ Two files under ``~/.config/aqara-cli/`` (overridable via ``AQARA_CONFIG_DIR``):
 
 - ``config.json`` — non-secret preferences (default home).
 - ``credentials.json`` — secrets: app_id, app_key, key_id, region, access_token,
-  refresh_token, open_id. **Mode 600.** Env vars (``AQARA_OPEN_*``) still take
-  precedence if set, so users with their own secret manager (chezmoi, 1Password
-  CLI, etc.) can keep using it; ``credentials.json`` is a fallback for users
-  who want everything in one place.
+  refresh_token, open_id. **Mode 600.** App settings favor the environment.
+  Tokens favor a complete pair in credentials.json so stale shell exports
+  cannot override a refresh.
 
-Token refresh writes back to ``credentials.json`` if it exists, so a recurring
-refresher (see ``auth install-refresher``) survives across processes.
+Token refresh persists the effective pair in credentials.json.
 """
 
 from __future__ import annotations
@@ -76,7 +74,8 @@ def load_credentials() -> dict:
     if not CREDENTIALS_FILE.exists():
         return {}
     try:
-        return json.loads(CREDENTIALS_FILE.read_text())
+        creds = json.loads(CREDENTIALS_FILE.read_text())
+        return creds if isinstance(creds, dict) else {}
     except Exception:
         return {}
 
