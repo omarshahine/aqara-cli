@@ -55,12 +55,12 @@ def observe(value: object, *, secret: bool = False, private: bool = False) -> No
     elif isinstance(value, (list, tuple)):
         for item in value:
             observe(item, secret=secret, private=private)
+    elif secret or private:
+        if isinstance(value, str) or type(value) in (int, float):
+            remember(str(value), private=private)
     elif isinstance(value, str):
-        if secret or private:
-            remember(value, private=private)
-        else:
-            for match in _INLINE.finditer(value):
-                remember(*match.groups()[1:], private=_normalize(match["key"]) in _PRIVATE_KEYS)
+        for match in _INLINE.finditer(value):
+            remember(*match.groups()[1:], private=_normalize(match["key"]) in _PRIVATE_KEYS)
 
 
 def redact_text(value: str, *, allow_tokens: bool = False) -> str:
@@ -92,6 +92,8 @@ def _redact(value):
         return [_redact(item) for item in value]
     if isinstance(value, str):
         return redact_text(value)
+    if type(value) in (int, float) and str(value) in (_known.get() or {}):
+        return MASK
     return value
 
 

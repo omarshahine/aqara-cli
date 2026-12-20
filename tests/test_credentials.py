@@ -407,3 +407,37 @@ def test_get_token_keeps_stored_refresh_token_if_response_omits_it(monkeypatch, 
     assert_clean(result.output)
     assert api._load_env()["AQARA_OPEN_ACCESS_TOKEN"] == NEW_ACCESS
     assert api._load_env()["AQARA_OPEN_REFRESH_TOKEN"] == OLD_REFRESH
+
+
+def test_access_only_bootstrap_reports_that_exported_access_token_still_wins(monkeypatch, fake_app):
+    respond(monkeypatch, {"code": 0, "result": {"accessToken": NEW_ACCESS}})
+
+    result = CliRunner().invoke(cli, ["auth", "get-token", "example-account", "example-code"])
+
+    assert result.exit_code == 0, result.output
+    assert_clean(result.output)
+    status = json.loads(result.stdout)
+    assert status["access_token_saved"] is True
+    assert status["access_token_active"] is False
+    assert "exported access token still takes precedence" in status["next"]
+    assert "unset AQARA_OPEN_ACCESS_TOKEN aqara_open_access_token" in status["next"]
+    assert config.load_credentials()["access_token"] == NEW_ACCESS
+    assert api._load_env()["AQARA_OPEN_ACCESS_TOKEN"] == OLD_ACCESS
+    monkeypatch.delenv("AQARA_OPEN_ACCESS_TOKEN")
+    assert api._load_env()["AQARA_OPEN_ACCESS_TOKEN"] == NEW_ACCESS
+
+
+def test_numeric_auth_code_is_redacted_in_response_echoes(monkeypatch, fake_app):
+    code = 123456
+    respond(monkeypatch, {
+        "code": 0,
+        "result": {"authCode": code, "numeric_echo": code, "text_echo": f"echo {code}"},
+    })
+
+    result = CliRunner().invoke(cli, ["call", "example.intent"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)["result"]
+    assert payload["authCode"] == payload["numeric_echo"] == "[redacted]"
+    assert payload["text_echo"] == "echo [redacted]"
+    assert str(code) not in result.output

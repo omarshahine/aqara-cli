@@ -593,24 +593,34 @@ def _finish_token_exchange(result, *, no_save, **metadata):
         refresh_token = None
     expires_in = result.get("expiresIn") or result.get("expires_in")
     open_id = result.get("openId") or result.get("open_id") or result.get("openid")
-    if not no_save:
+    if no_save:
+        next_step = (
+            "Export AQARA_OPEN_ACCESS_TOKEN and AQARA_OPEN_REFRESH_TOKEN if needed. "
+            "A complete token pair in credentials.json takes precedence over exported tokens."
+        )
+    else:
         # If Aqara returns only a new access token, the stored refresh token stays valid.
         config.update_credentials(
             access_token=access_token,
             refresh_token=refresh_token,
             open_id=open_id,
         )
+        access_token_active = api._load_env().get("AQARA_OPEN_ACCESS_TOKEN") == access_token
+        metadata["access_token_active"] = access_token_active
+        if access_token_active:
+            next_step = "Run `aqara auth install-refresher` to keep tokens fresh automatically."
+        else:
+            next_step = (
+                "The exported access token still takes precedence because credentials.json "
+                "has no complete token pair. Run "
+                "`unset AQARA_OPEN_ACCESS_TOKEN aqara_open_access_token` to use the saved access token."
+            )
     _token_output({
         **metadata,
         "expires_in": expires_in,
         "open_id": open_id,
         "saved_to_credentials_file": not no_save,
-        "next": (
-            "Export AQARA_OPEN_ACCESS_TOKEN and AQARA_OPEN_REFRESH_TOKEN if needed. "
-            "A complete token pair in credentials.json takes precedence over exported tokens."
-            if no_save else
-            "Run `aqara auth install-refresher` to keep tokens fresh automatically."
-        ),
+        "next": next_step,
     }, access_token, refresh_token, no_save=no_save)
 
 
