@@ -594,6 +594,7 @@ def _finish_token_exchange(result, *, no_save, **metadata):
     expires_in = result.get("expiresIn") or result.get("expires_in")
     open_id = result.get("openId") or result.get("open_id") or result.get("openid")
     if not no_save:
+        # If Aqara returns only a new access token, the stored refresh token stays valid.
         config.update_credentials(
             access_token=access_token,
             refresh_token=refresh_token,
@@ -1022,11 +1023,14 @@ def _scrub_refresh_log(fd):
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             lines = log.readlines()
-            summaries = [line for line in lines if _parse_refresh_summary(line) is not None]
-            if len(summaries) != len(lines):
+            summaries = [
+                (json.dumps(record) + "\n").encode()
+                for line in lines
+                if (record := _parse_refresh_summary(line)) is not None
+            ]
+            if summaries != lines:
                 log.seek(0)
-                for line in summaries:
-                    log.write(line.rstrip(b"\r\n") + b"\n")
+                log.writelines(summaries)
                 log.truncate()
                 log.flush()
         finally:

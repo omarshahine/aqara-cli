@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from aqara_cli import api, config
-from aqara_cli.main import cli
+from aqara_cli.main import _refresh_log_path, cli
 
 APP_KEY = "test-app-secret"
 OLD_ACCESS = "test-old-access"
@@ -368,3 +368,42 @@ def test_first_safe_refresh_scrubs_legacy_log_and_retains_safe_records(monkeypat
     assert [json.loads(line) for line in log_text.splitlines()] == [
         old_summary, json.loads(result.stdout),
     ]
+
+
+def test_home_and_default_refresh_log_resolve_inside_test_directory(tmp_path):
+    home = tmp_path / "home"
+    assert Path.home().resolve() == home.resolve()
+    assert Path("~").expanduser().resolve() == home.resolve()
+    assert _refresh_log_path().resolve().is_relative_to(home.resolve())
+    assert config.CREDENTIALS_FILE.resolve().is_relative_to(tmp_path.resolve())
+
+
+def test_refresh_rewrites_validated_log_line_with_duplicate_keys(monkeypatch, fake_app):
+    monkeypatch.setattr("sys.platform", "darwin")
+    log_file = _refresh_log_path()
+    log_file.parent.mkdir(parents=True)
+    summary = {"timestamp": "2026-12-20T12:00:00+00:00", "refreshed": True, "expires_in": 3600}
+    # The later expiry wins during decoding. The earlier value must not survive in the log.
+    log_file.write_text(f'{{"expires_in": {json.dumps(OLD_REFRESH)}, ' + json.dumps(summary)[1:] + "\n")
+    respond(monkeypatch, {"code": 0, "result": PAIR})
+
+    result = CliRunner().invoke(cli, ["refresh"])
+
+    assert result.exit_code == 0, result.output
+    log_text = log_file.read_text()
+    assert_clean(log_text)
+    assert log_text.count('"expires_in"') == 1
+    assert json.loads(log_text) == summary
+
+
+def test_get_token_keeps_stored_refresh_token_if_response_omits_it(monkeypatch, fake_app):
+    config.update_credentials(access_token=OLD_ACCESS, refresh_token=OLD_REFRESH)
+    monkeypatch.setenv("AQARA_OPEN_REFRESH_TOKEN", "stale-export")
+    respond(monkeypatch, {"code": 0, "result": {"accessToken": NEW_ACCESS}})
+
+    result = CliRunner().invoke(cli, ["auth", "get-token", "example-account", "example-code"])
+
+    assert result.exit_code == 0, result.output
+    assert_clean(result.output)
+    assert api._load_env()["AQARA_OPEN_ACCESS_TOKEN"] == NEW_ACCESS
+    assert api._load_env()["AQARA_OPEN_REFRESH_TOKEN"] == OLD_REFRESH
