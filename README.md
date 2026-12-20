@@ -77,15 +77,19 @@ Two options. **Pick one.**
 #### Option A — credentials.json (recommended for new users)
 
 ```bash
-aqara auth set-app \
+secret-manager read app-key | aqara auth set-app \
   --app-id "<your-AppId>" \
-  --app-key "<your-AppKey>" \
+  --app-key-stdin \
   --key-id "<your-KeyId>" \
   --region usa
 ```
 
-This writes `~/.config/aqara-cli/credentials.json` with mode `0600`. The CLI
-will read from this file unless overridden by env vars (see Option B).
+Replace `secret-manager read app-key` with the command you use to retrieve the
+key. You can also omit `--app-key-stdin` to read `AQARA_OPEN_APP_KEY` from the
+environment. The older `--app-key` flag still works and warns that the key is
+visible in process arguments.
+
+This writes `~/.config/aqara-cli/credentials.json` with mode `0600`.
 
 #### Option B — env vars (if you use a secret manager like chezmoi, 1Password CLI, etc.)
 
@@ -98,8 +102,12 @@ export AQARA_OPEN_KEY_ID="<your-KeyId>"
 export AQARA_OPEN_REGION="usa"   # one of: usa cn eu ru kr — default: usa
 ```
 
-Env vars **always win** over `credentials.json`. Lower-case variants
-(`aqara_open_app_id`, …) are also accepted for legacy shell setups.
+For app settings, the CLI checks upper-case env vars, lower-case env vars,
+then `credentials.json`. For tokens, a complete access and refresh pair in
+`credentials.json` takes precedence over shell exports. Without a complete
+stored pair, the CLI checks the environment first for each token. Refresh
+saves the resulting pair to the file for the next command, including when
+the initial tokens came from the environment.
 
 ### Step 3 — Bootstrap user tokens (browser OAuth — recommended)
 
@@ -136,8 +144,9 @@ Flags worth knowing:
   with the new port on the developer portal).
 - `--no-browser` to print the URL without opening it (useful over SSH —
   forward the port locally, then click the link).
-- `--no-save` to print tokens without writing credentials.json (for users
-  who keep secrets in their own manager).
+- `--no-save` to print tokens to stdout without writing credentials.json.
+  Both `auth browser-flow` and `auth get-token` warn on stderr when you
+  request this output. Keep stdout out of logs when using this flag.
 
 Token lifetimes (as of 2026-05):
 
@@ -188,7 +197,10 @@ This writes a launchd plist at
 `~/Library/LaunchAgents/com.shahine.aqara-cli.refresh.plist` that runs
 `aqara refresh` every 5 days (well inside both the 7-day access window and
 the 30-day refresh window). Logs land at
-`~/Library/Logs/aqara-cli/refresh.log`.
+`~/Library/Logs/aqara-cli/refresh.log` with mode `0600`. Each new line records
+the timestamp, outcome, and expiry or a safe error code and message. When
+upgrading from an older version, treat existing logs as sensitive. They may
+contain earlier tokens. `aqara auth status` only displays the new summaries.
 
 Check on it any time:
 
@@ -250,7 +262,7 @@ aqara call config.auth.refreshToken
 aqara call -v query.device.subInfo --data '{"did":"lumi.example1234abcd"}'
 ```
 
-Pass `-v` to print the outbound request (URL + headers minus secrets).
+Pass `-v` to print the outbound request with credentials redacted.
 
 ## Verified intent quirks
 

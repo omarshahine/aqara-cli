@@ -4,16 +4,79 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import click
 
-from . import api, config
+from . import api, config, redaction
 
 
-def _json(data) -> None:
-    """Print data as formatted JSON to stdout."""
-    click.echo(json.dumps(data, indent=2, default=str))
+class SafeGroup(click.Group):
+    def main(self, args=None, *positional, **kwargs):
+        # Click formats usage errors outside invoke(), so keep the redaction
+        # scope active for parsing, execution, and error reporting.
+        args = list(sys.argv[1:] if args is None else args)
+        with redaction.scope():
+            api._load_env()
+            for index, arg in enumerate(args):
+                if arg.startswith("--app-key="):
+                    redaction.remember(arg.partition("=")[2], private=True)
+                if arg == "--app-key" and index + 1 < len(args):
+                    redaction.remember(args[index + 1], private=True)
+            try:
+                result = super().main(args, *positional, **{**kwargs, "standalone_mode": False})
+                if kwargs.get("standalone_mode", True):
+                    raise SystemExit(result if isinstance(result, int) else 0)
+                return result
+            except click.ClickException as exc:
+                message = redaction.redact_text(exc.format_message())
+                exc.format_message = lambda: message
+                if not kwargs.get("standalone_mode", True):
+                    raise
+                exc.show()
+                raise SystemExit(exc.exit_code) from None
+            except (KeyboardInterrupt, click.Abort):
+                if not kwargs.get("standalone_mode", True):
+                    raise
+                click.echo("Aborted!", err=True)
+                raise SystemExit(1) from None
+            except Exception as exc:
+                message = str(exc) if isinstance(exc, api.AqaraError) else "Command failed"
+                error = click.ClickException(redaction.redact_text(message))
+                if not kwargs.get("standalone_mode", True):
+                    raise error from None
+                error.show()
+                raise SystemExit(error.exit_code) from None
+
+
+def _json(data, **kwargs) -> None:
+    """Print redacted JSON to stdout."""
+    click.echo(redaction.dumps(data, **kwargs))
+
+
+def _token_output(data, access_token, refresh_token, *, no_save):
+    if no_save:
+        click.echo(
+            "Warning: stdout contains credentials. Keep it out of logs and shared output.",
+            err=True,
+        )
+        safe = redaction.redact(data)
+        safe.update(
+            access_token=redaction.redact_text(access_token, allow_tokens=True),
+            refresh_token=(
+                redaction.redact_text(refresh_token, allow_tokens=True) if refresh_token else None
+            ),
+        )
+        click.echo(json.dumps(safe, indent=2))
+    else:
+        _json({
+            **data,
+            "access_token_saved": True,
+            "refresh_token_saved": bool(refresh_token),
+        })
 
 
 def _resolve_home(home: str | None) -> str | None:
@@ -35,7 +98,7 @@ def _resolve_home(home: str | None) -> str | None:
     )
 
 
-@click.group()
+@click.group(cls=SafeGroup)
 @click.option(
     "--home",
     "home",
@@ -385,7 +448,7 @@ def scene_run(scene_id):
     "-v",
     "--verbose",
     is_flag=True,
-    help="Print the outbound request (URL + headers minus secrets, body).",
+    help="Print the outbound request with credentials redacted.",
 )
 def call(intent, data_json, verbose):
     """Make a raw Aqara Open API call by intent.
@@ -421,7 +484,8 @@ def auth():
 
 @auth.command("set-app")
 @click.option("--app-id", required=True, help="AppId from developer.aqara.com")
-@click.option("--app-key", required=True, help="AppKey from developer.aqara.com")
+@click.option("--app-key", help="AppKey from developer.aqara.com (visible in process arguments).")
+@click.option("--app-key-stdin", is_flag=True, help="Read the AppKey from standard input.")
 @click.option("--key-id", required=True, help="KeyId from developer.aqara.com")
 @click.option(
     "--region",
@@ -429,11 +493,22 @@ def auth():
     default="usa",
     show_default=True,
 )
-def auth_set_app(app_id, app_key, key_id, region):
+def auth_set_app(app_id, app_key, app_key_stdin, key_id, region):
     """Persist your developer-app credentials to ~/.config/aqara-cli/credentials.json.
 
     Alternative to setting AQARA_OPEN_APP_ID/_KEY/_ID/_REGION as env vars.
     """
+    if app_key is not None:
+        if app_key_stdin:
+            raise click.UsageError("Choose either --app-key or --app-key-stdin.")
+        click.echo("Warning: --app-key exposes the key in process arguments. Use --app-key-stdin.", err=True)
+    elif app_key_stdin:
+        app_key = sys.stdin.readline().rstrip("\r\n")
+    else:
+        app_key = os.environ.get("AQARA_OPEN_APP_KEY") or os.environ.get("aqara_open_app_key")
+    if not app_key:
+        raise click.UsageError("Provide an app key using --app-key-stdin or AQARA_OPEN_APP_KEY.")
+    redaction.remember(app_key, private=True)
     from . import config as _config
 
     _config.update_credentials(
@@ -501,44 +576,38 @@ def auth_get_token(account, auth_code, account_type, no_save):
         aqara auth get-token you@example.com 123456
     """
     resp = api.exchange_auth_code(account, auth_code, account_type=account_type)
-    result = resp.get("result") or {}
-    access_token = result.get("accessToken")
-    refresh_token = result.get("refreshToken")
-    expires_in = result.get("expiresIn")
-    open_id = result.get("openId")
-    if not access_token:
-        raise click.ClickException(
-            f"no accessToken in response result: {result}"
-        )
+    _finish_token_exchange(resp.get("result"), no_save=no_save, account=account)
 
-    saved = False
+
+def _finish_token_exchange(result, *, no_save, **metadata):
+    if not isinstance(result, dict):
+        raise click.ClickException("Aqara returned an unexpected token response.")
+    redaction.observe(result)
+    access_token = result.get("accessToken") or result.get("access_token")
+    refresh_token = result.get("refreshToken") or result.get("refresh_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise click.ClickException("Aqara token response omitted the access token.")
+    if not isinstance(refresh_token, str):
+        refresh_token = None
+    expires_in = result.get("expiresIn") or result.get("expires_in")
+    open_id = result.get("openId") or result.get("open_id") or result.get("openid")
     if not no_save:
-        from . import config as _config
-
-        _config.update_credentials(
+        config.update_credentials(
             access_token=access_token,
             refresh_token=refresh_token,
             open_id=open_id,
         )
-        os.environ["AQARA_OPEN_ACCESS_TOKEN"] = access_token
-        if refresh_token:
-            os.environ["AQARA_OPEN_REFRESH_TOKEN"] = refresh_token
-        saved = True
-
-    _json({
-        "account": account,
+    _token_output({
+        **metadata,
         "expires_in": expires_in,
         "open_id": open_id,
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "saved_to_credentials_file": saved,
+        "saved_to_credentials_file": not no_save,
         "next": (
-            "Run `aqara auth install-refresher` to keep tokens fresh "
-            "automatically." if saved else
-            "Export AQARA_OPEN_ACCESS_TOKEN + AQARA_OPEN_REFRESH_TOKEN to "
-            "your shell, then run `aqara auth install-refresher`."
+            "Export AQARA_OPEN_ACCESS_TOKEN and AQARA_OPEN_REFRESH_TOKEN if needed."
+            if no_save else
+            "Run `aqara auth install-refresher` to keep tokens fresh automatically."
         ),
-    })
+    }, access_token, refresh_token, no_save=no_save)
 
 
 @auth.command("browser-flow")
@@ -622,7 +691,7 @@ def auth_browser_flow(port, no_save, no_browser):
             msg = (
                 "Authorization received. You can close this tab."
                 if captured.get("code") else
-                f"Authorization failed: {captured}"
+                "Authorization failed."
             )
             self.wfile.write(f"<html><body><h2>{msg}</h2></body></html>".encode())
 
@@ -631,11 +700,10 @@ def auth_browser_flow(port, no_save, no_browser):
 
     try:
         srv = http.server.HTTPServer(("127.0.0.1", port), CallbackHandler)
-    except OSError as exc:
+    except OSError:
         raise click.ClickException(
-            f"can't bind to port {port} ({exc}). Pass --port <other> or stop "
-            "whatever's using it."
-        ) from exc
+            f"can't bind to port {port}. Pass --port <other> or stop whatever's using it."
+        ) from None
 
     state = _secrets.token_hex(8)
     auth_url = (
@@ -648,7 +716,7 @@ def auth_browser_flow(port, no_save, no_browser):
         })
     )
 
-    click.echo(f"Authorize URL:\n  {auth_url}\n", err=True)
+    click.echo(redaction.redact_text(f"Authorize URL:\n  {auth_url}\n"), err=True)
     click.echo(
         f"After you click Authorize, your browser will redirect to {redirect_uri}\n"
         "which this command is listening on. Waiting...\n",
@@ -669,17 +737,14 @@ def auth_browser_flow(port, no_save, no_browser):
     srv.server_close()
 
     if captured.get("state") != state:
-        raise click.ClickException(
-            f"state mismatch — expected {state!r}, got {captured.get('state')!r}"
-        )
+        raise click.ClickException("OAuth callback state mismatch.")
     if captured.get("error"):
-        raise click.ClickException(f"authorize error: {captured['error']}")
+        raise click.ClickException("Aqara rejected authorization.")
     code = captured.get("code")
     if not code:
         raise click.ClickException("no code captured from the callback")
 
-    click.echo(f"Got authorization code (first 8: {code[:8]}…)", err=True)
-    click.echo("Exchanging for access token...", err=True)
+    click.echo("Exchanging the authorization code for tokens...", err=True)
 
     token_url = f"https://{domain}/v3.0/open/access_token"
     form = urllib.parse.urlencode({
@@ -697,52 +762,36 @@ def auth_browser_flow(port, no_save, no_browser):
     )
     try:
         with urlopen(req, timeout=15) as resp:
-            raw = resp.read()
-    except Exception as exc:
-        raise click.ClickException(f"token exchange failed: {exc}") from exc
+            data = json.loads(resp.read())
+    except OSError:
+        raise click.ClickException("Aqara token exchange request failed.") from None
+    except ValueError:
+        raise click.ClickException("Aqara returned an invalid JSON token response.") from None
 
+    if not isinstance(data, dict):
+        raise click.ClickException("Aqara returned an unexpected token response.")
+    redaction.observe(data)
+    _finish_token_exchange(data.get("result", data), no_save=no_save)
+
+
+def _refresh_log_path():
+    return Path.home() / "Library" / "Logs" / "aqara-cli" / "refresh.log"
+
+
+def _protect_refresh_log(path, *, create=False):
+    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        raise click.ClickException(
-            f"non-JSON token response: {raw.decode('utf-8', errors='replace')[:400]}"
-        ) from exc
-
-    # Response shape varies: sometimes flat, sometimes {result: {...}}.
-    result = data.get("result") if isinstance(data.get("result"), dict) else data
-    access_token = result.get("accessToken") or result.get("access_token")
-    refresh_token = result.get("refreshToken") or result.get("refresh_token")
-    open_id = result.get("openId") or result.get("open_id") or result.get("openid")
-    expires_in = result.get("expiresIn") or result.get("expires_in")
-
-    if not access_token:
-        raise click.ClickException(f"no access_token in token response: {data}")
-
-    saved = False
-    if not no_save:
-        from . import config as _config
-
-        _config.update_credentials(
-            access_token=access_token,
-            refresh_token=refresh_token,
-            open_id=open_id,
-        )
-        os.environ["AQARA_OPEN_ACCESS_TOKEN"] = access_token
-        if refresh_token:
-            os.environ["AQARA_OPEN_REFRESH_TOKEN"] = refresh_token
-        saved = True
-
-    _json({
-        "expires_in": expires_in,
-        "open_id": open_id,
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "saved_to_credentials_file": saved,
-        "next": (
-            "Run `aqara info` to verify, then `aqara auth install-refresher` "
-            "to keep tokens fresh automatically."
-        ),
-    })
+        fd = os.open(path, flags, 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        return
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
 
 
 @auth.command("install-refresher")
@@ -789,9 +838,9 @@ def auth_install_refresher(interval_days, label):
             "`pipx install aqara-cli` first."
         )
 
-    log_dir = Path.home() / "Library" / "Logs" / "aqara-cli"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / "refresh.log"
+    log_file = _refresh_log_path()
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    _protect_refresh_log(log_file, create=True)
 
     plist_dir = Path.home() / "Library" / "LaunchAgents"
     plist_dir.mkdir(parents=True, exist_ok=True)
@@ -822,6 +871,9 @@ def auth_install_refresher(interval_days, label):
 
     <key>ProcessType</key>
     <string>Background</string>
+
+    <key>Umask</key>
+    <integer>63</integer>
 
     <key>StandardOutPath</key>
     <string>{log_file}</string>
@@ -881,7 +933,7 @@ def auth_status():
     import subprocess
 
     label = "com.shahine.aqara-cli.refresh"
-    log_file = Path.home() / "Library" / "Logs" / "aqara-cli" / "refresh.log"
+    log_file = _refresh_log_path()
     plist_path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
 
     listed = subprocess.run(
@@ -891,8 +943,9 @@ def auth_status():
     last_log = ""
     if log_file.exists():
         try:
-            tail = log_file.read_text().splitlines()[-20:]
-            last_log = "\n".join(tail)
+            _protect_refresh_log(log_file)
+            with log_file.open() as log:
+                last_log = "\n".join(_safe_refresh_tail(log))
         except Exception:
             pass
 
@@ -910,21 +963,73 @@ def auth_status():
 # ---------------------------------------------------------------------------
 # refresh — manually refresh the access token
 # ---------------------------------------------------------------------------
+_REFRESH_MESSAGES = {
+    "no refresh token configured",
+    "missing Aqara developer app credentials",
+    "unknown Aqara region",
+    "Aqara HTTP request failed",
+    "could not reach Aqara",
+    "Aqara returned an invalid JSON response",
+    "Aqara returned an unexpected response",
+    "Aqara rejected the refresh request",
+    "Aqara refresh response omitted the access token",
+    "could not save refreshed tokens",
+    "refresh failed",
+}
+
+
+def _safe_refresh_tail(lines):
+    """Read only current-format summaries. Legacy logs can contain rotated keys."""
+    from collections import deque
+
+    tail = deque(maxlen=20)
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        timestamp = record.get("timestamp")
+        if not isinstance(timestamp, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00", timestamp
+        ):
+            continue
+        if record.get("refreshed") is True and type(record.get("expires_in")) in (int, type(None)):
+            if set(record) == {"timestamp", "refreshed", "expires_in"}:
+                tail.append(redaction.dumps(record))
+        if record.get("refreshed") is False and type(record.get("error_code")) in (int, type(None)):
+            if set(record) == {"timestamp", "refreshed", "error_code", "error_message"}:
+                message = record["error_message"]
+                if isinstance(message, str) and message in _REFRESH_MESSAGES:
+                    tail.append(redaction.dumps(record))
+    return tail
+
+
 @cli.command()
 @click.option("-v", "--verbose", is_flag=True)
 def refresh(verbose):
-    """Refresh the access token using the stored refresh token.
-
-    Updates os.environ for the current process. To persist across shells,
-    re-export the new token from the response, or wire your own secret store.
-    """
-    resp = api.refresh_access_token(verbose=verbose)
-    out = {
+    """Refresh and save the tokens. Print a timestamped status summary."""
+    record = {"timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    try:
+        if sys.platform == "darwin":
+            _protect_refresh_log(_refresh_log_path())
+        resp = api.refresh_access_token(verbose=verbose)
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, api.AqaraError) else "refresh failed"
+        _json({
+            **record,
+            "refreshed": False,
+            "error_code": exc.code if isinstance(exc, api.AqaraError) else None,
+            "error_message": message if message in _REFRESH_MESSAGES else "refresh failed",
+        })
+        raise click.exceptions.Exit(1) from None
+    expires_in = resp["result"].get("expiresIn")
+    _json({
+        **record,
         "refreshed": True,
-        "access_token_set": bool(os.environ.get("AQARA_OPEN_ACCESS_TOKEN")),
-        "response": resp,
-    }
-    _json(out)
+        "expires_in": expires_in if type(expires_in) is int else None,
+    })
 
 
 if __name__ == "__main__":

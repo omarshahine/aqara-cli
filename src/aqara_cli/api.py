@@ -41,7 +41,10 @@ import secrets as _secrets
 import sys
 import time
 from typing import Any
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+
+from . import redaction
 
 REGION_DOMAINS = {
     "usa": "open-usa.aqara.com",
@@ -80,31 +83,30 @@ ENV_TO_CRED = {
 
 
 class AqaraError(RuntimeError):
-    """Raised for missing config or non-zero API response codes."""
+    """Raised for missing config or failed API requests."""
+
+    def __init__(self, message: str, *, code: object = None):
+        super().__init__(redaction.redact_text(message))
+        self.code = code if type(code) is int else None
 
 
 def _load_env() -> dict[str, str]:
-    """Resolve Aqara credentials.
-
-    Lookup order per key:
-      1. Process environment, upper-case (``AQARA_OPEN_APP_ID``)
-      2. Process environment, lower-case (``aqara_open_app_id``)
-      3. ``~/.config/aqara-cli/credentials.json`` (lower-case key)
-
-    Env vars always win, so users with chezmoi/1Password-managed env vars are
-    unaffected by the existence of ``credentials.json``.
-    """
-    # Local import avoids a config↔api circular import at module load time.
+    """Prefer a persisted token pair and keep environment precedence for app settings."""
     from . import config as _config
 
     creds_file = _config.load_credentials()
     env: dict[str, str] = {}
-    for k in ENV_KEYS:
-        v = os.environ.get(k) or os.environ.get(k.lower())
-        if not v:
-            v = creds_file.get(ENV_TO_CRED[k])
-        if v:
-            env[k] = v
+    have_file_pair = all(creds_file.get(name) for name in ("access_token", "refresh_token"))
+    for k, name in ENV_TO_CRED.items():
+        upper = os.environ.get(k)
+        lower = os.environ.get(k.lower())
+        stored = creds_file.get(name)
+        if redaction.secret_key(name):
+            redaction.remember(upper, lower, stored, private=name == "app_key")
+        if have_file_pair and name in ("access_token", "refresh_token"):
+            env[k] = stored
+        elif value := upper or lower or stored:
+            env[k] = value
     return env
 
 
@@ -150,6 +152,7 @@ def _raw_call(
     ts = str(int(time.time() * 1000))
     nonce = _secrets.token_hex(8)
     sign = _sign(access_token, app_id, key_id, nonce, ts, app_key)
+    redaction.remember(sign, private=True)
     headers = {
         "Content-Type": "application/json",
         "Appid": app_id,
@@ -164,85 +167,76 @@ def _raw_call(
     body = {"intent": intent, "data": data or {}}
     body_bytes = json.dumps(body, separators=(",", ":")).encode("utf-8")
 
+    redaction.observe(data)
     url = _endpoint(region)
     if verbose:
         print(
             f"POST {url}\n"
-            f"  intent={intent}  data={data}\n"
-            f"  app_id={app_id}  key_id={key_id}  ts={ts}  "
+            f"  intent={redaction.redact_text(intent)}  data={redaction.dumps(data)}\n"
+            f"  app_id={redaction.redact_text(app_id)}  key_id={redaction.redact_text(key_id)}  ts={ts}  "
             f"has_token={bool(access_token)}",
             file=sys.stderr,
         )
 
     req = Request(url, data=body_bytes, headers=headers, method="POST")
-    with urlopen(req, timeout=15) as resp:
-        raw = resp.read()
     try:
-        return json.loads(raw.decode("utf-8"))
-    except Exception:
-        return {"raw": raw.decode("utf-8", errors="replace")}
+        with urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read())
+    except HTTPError as exc:
+        raise AqaraError("Aqara HTTP request failed", code=exc.code) from None
+    except OSError:
+        raise AqaraError("could not reach Aqara") from None
+    except (ValueError, UnicodeError):
+        raise AqaraError("Aqara returned an invalid JSON response") from None
+    if not isinstance(payload, dict):
+        raise AqaraError("Aqara returned an unexpected response")
+    redaction.observe(payload)
+    return payload
 
 
 def _is_token_expired(resp: dict) -> bool:
     code = resp.get("code")
-    if code in EXPIRED_TOKEN_CODES:
+    if type(code) is int and code in EXPIRED_TOKEN_CODES:
         return True
-    msg = (
-        (resp.get("message") or "").lower()
-        + " "
-        + (resp.get("msgDetails") or "").lower()
+    msg = " ".join(
+        value.lower() for key in ("message", "msgDetails")
+        if isinstance(value := resp.get(key), str)
     )
     return any(frag in msg for frag in EXPIRED_TOKEN_MSG_FRAGMENTS)
 
 
 def refresh_access_token(*, verbose: bool = False) -> dict:
-    """Refresh the AccessToken using the stored refresh_token.
-
-    Calls intent ``config.auth.refreshToken`` with ``{refreshToken: <stored>}``.
-    On success, updates ``os.environ`` with the new tokens so the next
-    ``call()`` invocation uses them. **Does not** persist to disk — the caller
-    is responsible for re-exporting if they want the new tokens to outlive the
-    current process.
-    """
-    env = _load_env()
-    rt = env.get("AQARA_OPEN_REFRESH_TOKEN", "")
-    if not rt:
-        raise AqaraError(
-            "no AQARA_OPEN_REFRESH_TOKEN in env — re-authorize via "
-            "https://developer.aqara.com to obtain a new refresh token"
-        )
-    env_no_token = dict(env)
-    env_no_token["AQARA_OPEN_ACCESS_TOKEN"] = ""
-    resp = _raw_call(
-        "config.auth.refreshToken", {"refreshToken": rt},
-        env_no_token, verbose=verbose,
-    )
-    if resp.get("code") != 0:
-        raise AqaraError(
-            f"refresh failed: code={resp.get('code')} "
-            f"message={resp.get('message')!r}"
-        )
-    result = resp.get("result") or {}
-    new_at = result.get("accessToken")
-    new_rt = result.get("refreshToken")
-    open_id = result.get("openId")
-    if not new_at:
-        raise AqaraError(f"refresh returned no accessToken: {result}")
-    os.environ["AQARA_OPEN_ACCESS_TOKEN"] = new_at
-    if new_rt:
-        os.environ["AQARA_OPEN_REFRESH_TOKEN"] = new_rt
-
-    # If a credentials.json exists, write the new tokens back so a recurring
-    # refresher (and the next shell) sees them. This is a no-op for users who
-    # only use env vars and don't have a credentials.json.
+    """Refresh the access token and persist the effective token pair."""
     from . import config as _config
 
-    if _config.CREDENTIALS_FILE.exists():
+    env = _load_env()
+    rt = env.get("AQARA_OPEN_REFRESH_TOKEN")
+    if not rt:
+        raise AqaraError("no refresh token configured")
+    if not all(env.get(k) for k in ("AQARA_OPEN_APP_ID", "AQARA_OPEN_APP_KEY", "AQARA_OPEN_KEY_ID")):
+        raise AqaraError("missing Aqara developer app credentials")
+    if env.get("AQARA_OPEN_REGION", "usa").lower() not in REGION_DOMAINS:
+        raise AqaraError("unknown Aqara region")
+    env["AQARA_OPEN_ACCESS_TOKEN"] = ""
+    resp = _raw_call(
+        "config.auth.refreshToken", {"refreshToken": rt}, env, verbose=verbose,
+    )
+    if resp.get("code") != 0:
+        raise AqaraError("Aqara rejected the refresh request", code=resp.get("code"))
+    result = resp.get("result")
+    new_at = result.get("accessToken") if isinstance(result, dict) else None
+    if not isinstance(new_at, str) or not new_at:
+        raise AqaraError("Aqara refresh response omitted the access token")
+    candidate = result.get("refreshToken")
+    new_rt = candidate if isinstance(candidate, str) and candidate else rt
+    try:
         _config.update_credentials(
             access_token=new_at,
             refresh_token=new_rt,
-            open_id=open_id,
+            open_id=result.get("openId"),
         )
+    except OSError:
+        raise AqaraError("could not save refreshed tokens") from None
     return resp
 
 
@@ -268,9 +262,12 @@ def call(
 
     resp = _raw_call(intent, data, env, verbose=verbose)
 
-    if _retry and _is_token_expired(resp) and env.get("AQARA_OPEN_REFRESH_TOKEN"):
+    if (
+        _retry and not intent.startswith("config.auth.")
+        and _is_token_expired(resp) and env.get("AQARA_OPEN_REFRESH_TOKEN")
+    ):
         if verbose:
-            print(f"  token expired (code={resp.get('code')}); refreshing...", file=sys.stderr)
+            print("  token expired; refreshing...", file=sys.stderr)
         try:
             refresh_access_token(verbose=verbose)
         except AqaraError as exc:
@@ -284,10 +281,11 @@ def call(
 
 def ensure_ok(resp: dict, action: str = "call") -> dict:
     """Raise AqaraError if ``resp`` has a non-zero code; otherwise return it."""
+    redaction.observe(resp)
     code = resp.get("code")
     if code != 0:
         msg = resp.get("msgDetails") or resp.get("message") or "(no message)"
-        raise AqaraError(f"{action} failed: code={code} msg={msg!r}")
+        raise AqaraError(f"{action} failed: code={code} msg={redaction.redact(msg)!r}", code=code)
     return resp
 
 
