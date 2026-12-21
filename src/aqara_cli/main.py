@@ -50,11 +50,16 @@ def _safe_usage_error(error: click.UsageError) -> click.UsageError:
     if isinstance(error, click.MissingParameter):
         return click.MissingParameter(ctx=error.ctx, param=error.param, param_type=error.param_type)
     if isinstance(error, click.BadParameter):
-        return click.BadParameter(
-            "Check the expected value in --help.", ctx=error.ctx, param=error.param,
-        )
+        message = "Check the expected value in --help."
+        if error.param is not None and isinstance(error.param.type, click.Choice):
+            message = error.param.type.get_invalid_choice_message(redaction.MASK, error.ctx)
+        return click.BadParameter(message, ctx=error.ctx, param=error.param)
     if isinstance(error, click.NoSuchOption):
-        return click.UsageError("Unknown option. See --help for available options.", error.ctx)
+        # Let Click format suggestions from its registered options using a fixed message.
+        message = click.NoSuchOption(
+            error.option_name, message="Unknown option.", possibilities=error.possibilities,
+        ).format_message()
+        return click.UsageError(message, error.ctx)
     if isinstance(error, click.BadOptionUsage):
         return click.UsageError("Invalid option usage. See --help for expected values.", error.ctx)
     return click.UsageError("Unexpected command or arguments. See --help for usage.", error.ctx)
