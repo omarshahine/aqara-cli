@@ -225,6 +225,26 @@ def test_inline_redaction_masks_json_escaped_credentials(key):
         assert redaction.redact_text(message) == f'"{key}":"{redaction.MASK}"'
 
 
+@pytest.mark.parametrize(("value", "masked"), [
+    ("'first tail'", "'[redacted]'"),
+    ("'first tail\\'", "'[redacted]'"),
+    ('"first \\"tail\\""', '"[redacted]"'),
+    ('''"first 'tail'"''', '"[redacted]"'),
+    ("""'first "tail"'""", "'[redacted]'"),
+    ('"first tail', '"[redacted]'),
+    ("'first tail", "'[redacted]"),
+    ('"first tail\\', '"[redacted]'),
+    ('"first tail\\"', '"[redacted]'),
+    ("'first tail\\", "'[redacted]"),
+    ('"first tail\\\\"', '"[redacted]"'),
+])
+def test_inline_redaction_handles_quote_styles_and_unterminated_values(value, masked):
+    with redaction.scope():
+        assert redaction.redact_text(f"app_key={value}\nnext line") == (
+            f"app_key={masked}\nnext line"
+        )
+
+
 def test_complete_file_pair_overrides_stale_environment_and_refreshes_in_process(
     monkeypatch, fake_app,
 ):

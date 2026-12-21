@@ -15,7 +15,8 @@ _INLINE = re.compile(
     r"""(?i)(?<![\w-])(?P<key>(?:aqara_open_)?"""
     r"""(?:access[_-]?token|refresh[_-]?token|app[_-]?key)|"""
     r"""client[_-]?secret|auth[_-]?code|signature|sign)["']?\s*[:=]\s*"""
-    r"""(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s,;>&}\]]+))"""
+    # An unterminated quote consumes the rest of its line, including a final backslash.
+    r"""(?:"((?:\\[^\r\n]|[^"\\\r\n])*\\?)"?|'([^'\r\n]*)'?|([^\s,;>&}\]]+))"""
 )
 _known: ContextVar[dict[str, bool] | None] = ContextVar("known_credentials", default=None)
 
