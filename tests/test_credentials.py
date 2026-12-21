@@ -236,6 +236,23 @@ def test_usage_error_preserves_click_option_guidance(args, raw, safe, guidance, 
     assert USAGE_TOKEN not in result.output
 
 
+@pytest.mark.parametrize(("args", "guidance"), [
+    (["auth", "set-app", "--region"], "Option '--region' requires an argument."),
+    (["auth", "set-app", f"--app-key-stdin={USAGE_TOKEN}"],
+     "Option '--app-key-stdin' does not take a value."),
+])
+def test_bad_option_usage_preserves_click_message(args, guidance, monkeypatch):
+    runner = CliRunner()
+    result = runner.invoke(cli, args, prog_name="aqara")
+    monkeypatch.setattr(cli, "main", Group.main.__get__(cli))
+    baseline = runner.invoke(cli, args, prog_name="aqara")
+
+    assert result.exit_code == baseline.exit_code == 2
+    assert result.stderr == baseline.stderr
+    assert guidance in result.stderr
+    assert USAGE_TOKEN not in result.output
+
+
 @pytest.mark.parametrize("key", [
     "AQARA_OPEN_ACCESS_TOKEN", "AQARA_OPEN_REFRESH_TOKEN", "AQARA_OPEN_APP_KEY",
 ])
@@ -281,6 +298,28 @@ def test_inline_redaction_handles_quote_styles_and_unterminated_values(value, ma
 def test_inline_redaction_masks_multiline_credentials(value, masked):
     with redaction.scope():
         assert redaction.redact_text(f"app_key={value}") == f"app_key={masked}"
+
+
+@pytest.mark.parametrize("separator", ["\n", ", ", " "])
+def test_unterminated_inline_quote_does_not_hide_later_credential(separator):
+    message = f'app_key="synthetic-key{separator}access_token={USAGE_TOKEN}'
+    with redaction.scope():
+        payload = json.loads(redaction.dumps({"message": message, "diagnostic": USAGE_TOKEN}))
+    assert payload == {
+        "message": f'app_key="[redacted]{separator}access_token=[redacted]',
+        "diagnostic": "[redacted]",
+    }
+
+
+@pytest.mark.parametrize(("value", "masked"), [
+    (r"'it'\''synthetic-tail'", "'[redacted]'"),
+    (r"'first\' synthetic-tail'", "'[redacted]'"),
+    (r"'it'\''synthetic-tail", "'[redacted]"),
+    (r"'first\' synthetic-tail", "'[redacted]"),
+])
+def test_inline_redaction_masks_escaped_apostrophe(value, masked):
+    with redaction.scope():
+        assert redaction.redact_text(f"AQARA_OPEN_APP_KEY={value}") == f"AQARA_OPEN_APP_KEY={masked}"
 
 
 def test_complete_file_pair_overrides_stale_environment_and_refreshes_in_process(

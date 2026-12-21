@@ -61,6 +61,15 @@ def _safe_usage_error(error: click.UsageError) -> click.UsageError:
         ).format_message()
         return click.UsageError(message, error.ctx)
     if isinstance(error, click.BadOptionUsage):
+        # Parser arity errors may have no context. Keep only Click's templates
+        # that contain a registered option name and no supplied value.
+        name = error.option_name
+        if re.fullmatch(r"-{1,2}[a-zA-Z][a-zA-Z0-9-]*", name) and re.fullmatch(
+            rf"Option {re.escape(repr(name))} "
+            r"(?:does not take a value|requires an argument|requires [0-9]+ arguments)\.",
+            error.message,
+        ):
+            return click.UsageError(error.message, error.ctx)
         return click.UsageError("Invalid option usage. See --help for expected values.", error.ctx)
     return click.UsageError("Unexpected command or arguments. See --help for usage.", error.ctx)
 
