@@ -8,7 +8,7 @@ from urllib.error import URLError
 import pytest
 from click.testing import CliRunner
 
-from aqara_cli import api, config
+from aqara_cli import api, config, redaction
 from aqara_cli.main import _refresh_log_path, cli
 
 APP_KEY = "test-app-secret"
@@ -145,20 +145,48 @@ def test_set_app_parse_error_redacts_legacy_flag_value():
     assert_clean(result.output)
 
 
-@pytest.mark.parametrize("body", [
-    '{"AQARA_OPEN_ACCESS_TOKEN":"synthetic-token"}',
-    json.dumps({"nested": [{"AQARA_OPEN_ACCESS_TOKEN": 'synthetic-"token"'}]}),
-    '{"AQARA_OPEN_ACCESS_TOKEN":"synthetic-token","AQARA_OPEN_ACCESS_TOKEN":null}',
-    '{"AQARA_OPEN_ACCESS_TOKEN":"synthetic-token"',
+USAGE_TOKEN = "synthetic-usage-token"
+USAGE_JSON = json.dumps({"AQARA_OPEN_ACCESS_TOKEN": USAGE_TOKEN})
+REQUEST_CODE_ARGS = ["auth", "request-code", "example-account"]
+CALL_ARGS = ["call", "example.intent"]
+
+
+@pytest.mark.parametrize(("args", "diagnostic"), [
+    (REQUEST_CODE_ARGS + [f"--account-type={USAGE_JSON}"], "Invalid value for '--account-type'"),
+    (REQUEST_CODE_ARGS + ["--account-type", USAGE_JSON], "Invalid value for '--account-type'"),
+    (
+        REQUEST_CODE_ARGS + [
+            "--account-type", json.dumps({"AQARA_OPEN_ACCESS_TOKEN": USAGE_TOKEN}, indent=2),
+        ],
+        "Invalid value for '--account-type'",
+    ),
+    (CALL_ARGS + ["{", USAGE_JSON], "Unexpected command or arguments"),
+    (CALL_ARGS + [f"AQARA_OPEN_ACCESS_TOKEN={USAGE_TOKEN}"], "Unexpected command or arguments"),
+    (CALL_ARGS + [f'"AQARA_OPEN_APP_KEY":"{USAGE_TOKEN}"'], "Unexpected command or arguments"),
+    (CALL_ARGS + [USAGE_JSON], "Unexpected command or arguments"),
+    (CALL_ARGS + [USAGE_JSON[:-1]], "Unexpected command or arguments"),
+    (CALL_ARGS + [f"--unknown={USAGE_TOKEN}"], "Unknown option"),
+    ([USAGE_TOKEN], "Unexpected command or arguments"),
 ])
-def test_call_usage_error_redacts_misplaced_json_credentials(body):
-    result = CliRunner().invoke(cli, ["call", "example.intent", body, "unexpected"])
+def test_usage_error_does_not_echo_user_values(args, diagnostic, caplog):
+    result = CliRunner().invoke(cli, args)
 
     assert result.exit_code == 2
-    assert "Got unexpected extra arguments" in result.stderr
-    assert "unexpected)" in result.stderr
-    assert "synthetic-" not in result.stderr
-    assert "[redacted]" in result.stderr
+    assert "Usage:" in result.stderr
+    assert diagnostic in result.stderr
+    assert USAGE_TOKEN not in result.stdout
+    assert USAGE_TOKEN not in result.stderr
+    assert USAGE_TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize("key", [
+    "AQARA_OPEN_ACCESS_TOKEN", "AQARA_OPEN_REFRESH_TOKEN", "AQARA_OPEN_APP_KEY",
+])
+@pytest.mark.parametrize("template", ['{key}={token}', '"{key}":"{token}"', 'export {key}={token}'])
+def test_prefixed_credential_keys_are_redacted_in_free_text(key, template):
+    message = template.format(key=key, token=USAGE_TOKEN)
+    with redaction.scope():
+        assert redaction.redact_text(message) == template.format(key=key, token=redaction.MASK)
 
 
 def test_complete_file_pair_overrides_stale_environment_and_refreshes_in_process(

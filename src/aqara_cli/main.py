@@ -21,6 +21,32 @@ _REFRESH_REAUTHORIZATION = (
 )
 
 
+class _ValidationError(click.BadParameter):
+    """An application validation error whose message contains no user input."""
+
+
+class _UsageError(click.UsageError):
+    """An application usage error whose message contains no user input."""
+
+
+def _safe_usage_error(error: click.UsageError) -> click.UsageError:
+    # Build parser diagnostics from the command definition. Click can include
+    # raw or repr-quoted argv values in both the message and the exception.
+    if isinstance(error, (_UsageError, _ValidationError)):
+        return error
+    if isinstance(error, click.MissingParameter):
+        return click.MissingParameter(ctx=error.ctx, param=error.param, param_type=error.param_type)
+    if isinstance(error, click.BadParameter):
+        return click.BadParameter(
+            "Check the expected value in --help.", ctx=error.ctx, param=error.param,
+        )
+    if isinstance(error, click.NoSuchOption):
+        return click.UsageError("Unknown option. See --help for available options.", error.ctx)
+    if isinstance(error, click.BadOptionUsage):
+        return click.UsageError("Invalid option usage. See --help for expected values.", error.ctx)
+    return click.UsageError("Unexpected command or arguments. See --help for usage.", error.ctx)
+
+
 class SafeGroup(click.Group):
     def main(self, args=None, *positional, **kwargs):
         # Click formats usage errors outside invoke(), so keep the redaction
@@ -38,11 +64,14 @@ class SafeGroup(click.Group):
                 if kwargs.get("standalone_mode", True):
                     raise SystemExit(result if isinstance(result, int) else 0)
                 return result
+            except click.UsageError as exc:
+                error = _safe_usage_error(exc)
+                if not kwargs.get("standalone_mode", True):
+                    raise error from None
+                error.show()
+                raise SystemExit(error.exit_code) from None
             except click.ClickException as exc:
-                message = exc.format_message()
-                if isinstance(exc, click.UsageError):
-                    message = redaction.redact_usage_arguments(message, args)
-                message = redaction.redact_text(message)
+                message = redaction.redact_text(exc.format_message())
                 exc.format_message = lambda: message
                 if not kwargs.get("standalone_mode", True):
                     raise
@@ -267,7 +296,7 @@ def rename(did, new_name, dry_run):
         aqara rename lumi.example1234abcd "Front Door Sensor"
     """
     if not new_name or not new_name.strip():
-        raise click.BadParameter(
+        raise _ValidationError(
             "new_name must not be empty.", param_hint="'NEW_NAME'"
         )
     if dry_run:
@@ -340,7 +369,7 @@ def room_rename(position_id, new_name, dry_run):
         aqara room rename real2.exampleLivingRoom "Living Room"
     """
     if not new_name or not new_name.strip():
-        raise click.BadParameter(
+        raise _ValidationError(
             "new_name must not be empty.", param_hint="'NEW_NAME'"
         )
     if dry_run:
@@ -375,7 +404,7 @@ def room_create(ctx, name, home_id, dry_run):
         aqara room create "Mudroom"
     """
     if not name or not name.strip():
-        raise click.BadParameter("name must not be empty.", param_hint="'NAME'")
+        raise _ValidationError("name must not be empty.", param_hint="'NAME'")
 
     parent = home_id or _resolve_home(ctx.obj.get("home"))
     if not parent:
@@ -471,7 +500,9 @@ def call(intent, data_json, verbose):
     try:
         data = json.loads(data_json)
     except json.JSONDecodeError as exc:
-        raise click.BadParameter(f"--data must be valid JSON: {exc}") from exc
+        raise _ValidationError(
+            f"--data must be valid JSON (line {exc.lineno}, column {exc.colno})."
+        ) from None
     _json(api.call(intent, data, verbose=verbose))
 
 
@@ -511,14 +542,14 @@ def auth_set_app(app_id, app_key, app_key_stdin, key_id, region):
     """
     if app_key is not None:
         if app_key_stdin:
-            raise click.UsageError("Choose either --app-key or --app-key-stdin.")
+            raise _UsageError("Choose either --app-key or --app-key-stdin.")
         click.echo("Warning: --app-key exposes the key in process arguments. Use --app-key-stdin.", err=True)
     elif app_key_stdin:
         app_key = sys.stdin.readline().rstrip("\r\n")
     else:
         app_key = os.environ.get("AQARA_OPEN_APP_KEY") or os.environ.get("aqara_open_app_key")
     if not app_key:
-        raise click.UsageError("Provide an app key using --app-key-stdin or AQARA_OPEN_APP_KEY.")
+        raise _UsageError("Provide an app key using --app-key-stdin or AQARA_OPEN_APP_KEY.")
     redaction.remember(app_key, private=True)
     from . import config as _config
 

@@ -12,7 +12,8 @@ _TOKEN_KEYS = {
 }
 _PRIVATE_KEYS = {"appkey", "clientsecret", "sign", "signature", "aqaraopenappkey", "authcode"}
 _INLINE = re.compile(
-    r"""(?i)(?<![\w-])(?P<key>access[_-]?token|refresh[_-]?token|app[_-]?key|"""
+    r"""(?i)(?<![\w-])(?P<key>(?:aqara_open_)?"""
+    r"""(?:access[_-]?token|refresh[_-]?token|app[_-]?key)|"""
     r"""client[_-]?secret|auth[_-]?code|signature|sign)["']?\s*[:=]\s*"""
     r"""(?:"([^"]*)"|'([^']*)'|([^\s,;>&}\]]+))"""
 )
@@ -77,23 +78,6 @@ def redact_text(value: str, *, allow_tokens: bool = False) -> str:
 def redact(value):
     observe(value)
     return _redact(value)
-
-
-def redact_usage_arguments(message: str, args: list[str]) -> str:
-    """Mask credential-bearing JSON that Click echoes before invoking a command."""
-    for arg in args:
-        if arg not in message or not arg.lstrip().startswith(("{", "[")):
-            continue
-        try:
-            # Keep duplicate keys so an overwritten credential is still inspected.
-            payload = json.loads(arg, object_pairs_hook=lambda pairs: [{k: v} for k, v in pairs])
-            mask_argument = redact(payload) != payload
-        except (ValueError, RecursionError):
-            # An uninspectable JSON argument can still contain credentials.
-            mask_argument = True
-        if mask_argument:
-            message = message.replace(arg, MASK)
-    return message
 
 
 def _redact(value):
