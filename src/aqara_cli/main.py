@@ -39,7 +39,10 @@ class SafeGroup(click.Group):
                     raise SystemExit(result if isinstance(result, int) else 0)
                 return result
             except click.ClickException as exc:
-                message = redaction.redact_text(exc.format_message())
+                message = exc.format_message()
+                if isinstance(exc, click.UsageError):
+                    message = redaction.redact_usage_arguments(message, args)
+                message = redaction.redact_text(message)
                 exc.format_message = lambda: message
                 if not kwargs.get("standalone_mode", True):
                     raise

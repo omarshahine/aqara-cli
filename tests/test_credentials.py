@@ -145,6 +145,22 @@ def test_set_app_parse_error_redacts_legacy_flag_value():
     assert_clean(result.output)
 
 
+@pytest.mark.parametrize("body", [
+    '{"AQARA_OPEN_ACCESS_TOKEN":"synthetic-token"}',
+    json.dumps({"nested": [{"AQARA_OPEN_ACCESS_TOKEN": 'synthetic-"token"'}]}),
+    '{"AQARA_OPEN_ACCESS_TOKEN":"synthetic-token","AQARA_OPEN_ACCESS_TOKEN":null}',
+    '{"AQARA_OPEN_ACCESS_TOKEN":"synthetic-token"',
+])
+def test_call_usage_error_redacts_misplaced_json_credentials(body):
+    result = CliRunner().invoke(cli, ["call", "example.intent", body, "unexpected"])
+
+    assert result.exit_code == 2
+    assert "Got unexpected extra arguments" in result.stderr
+    assert "unexpected)" in result.stderr
+    assert "synthetic-" not in result.stderr
+    assert "[redacted]" in result.stderr
+
+
 def test_complete_file_pair_overrides_stale_environment_and_refreshes_in_process(
     monkeypatch, fake_app,
 ):
