@@ -6,9 +6,10 @@ from pathlib import Path
 from urllib.error import URLError
 
 import pytest
+from click import Group
 from click.testing import CliRunner
 
-from aqara_cli import api, config
+from aqara_cli import api, config, redaction
 from aqara_cli.main import _refresh_log_path, cli
 
 APP_KEY = "test-app-secret"
@@ -143,6 +144,182 @@ def test_set_app_parse_error_redacts_legacy_flag_value():
     ])
     assert result.exit_code == 2
     assert_clean(result.output)
+
+
+USAGE_TOKEN = "synthetic-usage-token"
+USAGE_JSON = json.dumps({"AQARA_OPEN_ACCESS_TOKEN": USAGE_TOKEN})
+REQUEST_CODE_ARGS = ["auth", "request-code", "example-account"]
+CALL_ARGS = ["call", "example.intent"]
+
+
+@pytest.mark.parametrize(("args", "diagnostic"), [
+    (REQUEST_CODE_ARGS + [f"--account-type={USAGE_JSON}"], "Invalid value for '--account-type'"),
+    (REQUEST_CODE_ARGS + ["--account-type", USAGE_JSON], "Invalid value for '--account-type'"),
+    (
+        REQUEST_CODE_ARGS + [
+            "--account-type", json.dumps({"AQARA_OPEN_ACCESS_TOKEN": USAGE_TOKEN}, indent=2),
+        ],
+        "Invalid value for '--account-type'",
+    ),
+    (CALL_ARGS + ["{", USAGE_JSON], "Unexpected command or arguments"),
+    (CALL_ARGS + [f"AQARA_OPEN_ACCESS_TOKEN={USAGE_TOKEN}"], "Unexpected command or arguments"),
+    (CALL_ARGS + [f'"AQARA_OPEN_APP_KEY":"{USAGE_TOKEN}"'], "Unexpected command or arguments"),
+    (CALL_ARGS + [USAGE_JSON], "Unexpected command or arguments"),
+    (CALL_ARGS + [USAGE_JSON[:-1]], "Unexpected command or arguments"),
+    (CALL_ARGS + [f"--unknown={USAGE_TOKEN}"], "Unknown option"),
+    ([USAGE_TOKEN], "No such command."),
+])
+def test_usage_error_does_not_echo_user_values(args, diagnostic, caplog):
+    result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 2
+    assert "Usage:" in result.stderr
+    assert diagnostic in result.stderr
+    assert USAGE_TOKEN not in result.stdout
+    assert USAGE_TOKEN not in result.stderr
+    assert USAGE_TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize("args", [[], ["auth"], ["room"]])
+def test_group_without_command_preserves_click_help(args, monkeypatch):
+    runner = CliRunner()
+    result = runner.invoke(cli, args, prog_name="aqara")
+    monkeypatch.setattr(cli, "main", Group.main.__get__(cli))
+    baseline = runner.invoke(cli, args, prog_name="aqara")
+
+    assert result.exit_code == baseline.exit_code == 2
+    assert result.stdout == baseline.stdout == ""
+    assert result.stderr == baseline.stderr
+    assert "Commands:" in result.stderr
+
+
+@pytest.mark.parametrize(("args", "typo"), [(["auth"], "set-ap"), ([], "devics")])
+def test_unknown_command_preserves_click_usage_and_suggestions(args, typo, monkeypatch):
+    runner = CliRunner()
+    argv = [*args, typo, USAGE_TOKEN]
+    result = runner.invoke(cli, argv, prog_name="aqara")
+    monkeypatch.setattr(cli, "main", Group.main.__get__(cli))
+    baseline = runner.invoke(cli, argv, prog_name="aqara")
+
+    assert result.exit_code == baseline.exit_code == 2
+    assert result.stdout == baseline.stdout == ""
+    assert result.stderr == baseline.stderr.replace(f"No such command {typo!r}.", "No such command.")
+    assert USAGE_TOKEN not in result.stderr
+
+
+@pytest.mark.parametrize(("args", "raw", "safe", "guidance"), [
+    (
+        REQUEST_CODE_ARGS + ["--account-typ", USAGE_TOKEN], "--account-typ",
+        "Unknown option.", "Did you mean",
+    ),
+    (
+        ["auth", "set-app", "--app-id", "example-app", "--key-id", "example-key-id",
+         "--region", USAGE_TOKEN],
+        USAGE_TOKEN, f"'{redaction.MASK}'", "'usa', 'cn', 'eu', 'ru', 'kr'",
+    ),
+])
+def test_usage_error_preserves_click_option_guidance(args, raw, safe, guidance, monkeypatch):
+    runner = CliRunner()
+    result = runner.invoke(cli, args, prog_name="aqara")
+    monkeypatch.setattr(cli, "main", Group.main.__get__(cli))
+    baseline = runner.invoke(cli, args, prog_name="aqara")
+    expected = baseline.stderr
+    if raw.startswith("--"):
+        for original in (f"No such option {raw!r}.", f"No such option: {raw}"):
+            expected = expected.replace(original, safe)
+    else:
+        expected = expected.replace(repr(raw), safe)
+
+    assert result.exit_code == baseline.exit_code == 2
+    assert result.stderr == expected
+    assert guidance in result.stderr
+    assert USAGE_TOKEN not in result.output
+
+
+@pytest.mark.parametrize(("args", "guidance"), [
+    (["auth", "set-app", "--region"], "Option '--region' requires an argument."),
+    (["auth", "set-app", f"--app-key-stdin={USAGE_TOKEN}"],
+     "Option '--app-key-stdin' does not take a value."),
+])
+def test_bad_option_usage_preserves_click_message(args, guidance, monkeypatch):
+    runner = CliRunner()
+    result = runner.invoke(cli, args, prog_name="aqara")
+    monkeypatch.setattr(cli, "main", Group.main.__get__(cli))
+    baseline = runner.invoke(cli, args, prog_name="aqara")
+
+    assert result.exit_code == baseline.exit_code == 2
+    assert result.stderr == baseline.stderr
+    assert guidance in result.stderr
+    assert USAGE_TOKEN not in result.output
+
+
+@pytest.mark.parametrize("key", [
+    "AQARA_OPEN_ACCESS_TOKEN", "AQARA_OPEN_REFRESH_TOKEN", "AQARA_OPEN_APP_KEY",
+])
+@pytest.mark.parametrize("template", ['{key}={token}', '"{key}":"{token}"', 'export {key}={token}'])
+def test_prefixed_credential_keys_are_redacted_in_free_text(key, template):
+    message = template.format(key=key, token=USAGE_TOKEN)
+    with redaction.scope():
+        assert redaction.redact_text(message) == template.format(key=key, token=redaction.MASK)
+
+
+@pytest.mark.parametrize("key", ["appKey", "AQARA_OPEN_APP_KEY"])
+def test_inline_redaction_masks_json_escaped_credentials(key):
+    quoted_token = json.dumps(f'{USAGE_TOKEN}"synthetic-tail')
+    message = f'"{key}":{quoted_token}'
+    with redaction.scope():
+        assert redaction.redact_text(message) == f'"{key}":"{redaction.MASK}"'
+
+
+@pytest.mark.parametrize(("value", "masked"), [
+    ("'first tail'", "'[redacted]'"),
+    ("'first tail\\'", "'[redacted]'"),
+    ('"first \\"tail\\""', '"[redacted]"'),
+    ('''"first 'tail'"''', '"[redacted]"'),
+    ("""'first "tail"'""", "'[redacted]'"),
+    ('"first tail', '"[redacted]'),
+    ("'first tail", "'[redacted]"),
+    ('"first tail\\', '"[redacted]'),
+    ('"first tail\\"', '"[redacted]'),
+    ("'first tail\\", "'[redacted]"),
+    ('"first tail\\\\"', '"[redacted]"'),
+])
+def test_inline_redaction_handles_quote_styles_and_unterminated_values(value, masked):
+    with redaction.scope():
+        assert redaction.redact_text(f"app_key={value}") == f"app_key={masked}"
+
+
+@pytest.mark.parametrize(("value", "masked"), [
+    ('"first\nsecond"\nnext line', '"[redacted]"\nnext line'),
+    ("'first\r\nsecond'\r\nnext line", "'[redacted]'\r\nnext line"),
+    ('"first\\\nsecond', '"[redacted]'),
+    ("'first\nsecond", "'[redacted]"),
+])
+def test_inline_redaction_masks_multiline_credentials(value, masked):
+    with redaction.scope():
+        assert redaction.redact_text(f"app_key={value}") == f"app_key={masked}"
+
+
+@pytest.mark.parametrize("separator", ["\n", ", ", " "])
+def test_unterminated_inline_quote_does_not_hide_later_credential(separator):
+    message = f'app_key="synthetic-key{separator}access_token={USAGE_TOKEN}'
+    with redaction.scope():
+        payload = json.loads(redaction.dumps({"message": message, "diagnostic": USAGE_TOKEN}))
+    assert payload == {
+        "message": f'app_key="[redacted]{separator}access_token=[redacted]',
+        "diagnostic": "[redacted]",
+    }
+
+
+@pytest.mark.parametrize(("value", "masked"), [
+    (r"'it'\''synthetic-tail'", "'[redacted]'"),
+    (r"'first\' synthetic-tail'", "'[redacted]'"),
+    (r"'it'\''synthetic-tail", "'[redacted]"),
+    (r"'first\' synthetic-tail", "'[redacted]"),
+])
+def test_inline_redaction_masks_escaped_apostrophe(value, masked):
+    with redaction.scope():
+        assert redaction.redact_text(f"AQARA_OPEN_APP_KEY={value}") == f"AQARA_OPEN_APP_KEY={masked}"
 
 
 def test_complete_file_pair_overrides_stale_environment_and_refreshes_in_process(

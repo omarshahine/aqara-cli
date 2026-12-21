@@ -12,9 +12,17 @@ _TOKEN_KEYS = {
 }
 _PRIVATE_KEYS = {"appkey", "clientsecret", "sign", "signature", "aqaraopenappkey", "authcode"}
 _INLINE = re.compile(
-    r"""(?i)(?<![\w-])(?P<key>access[_-]?token|refresh[_-]?token|app[_-]?key|"""
+    # Look ahead so a malformed value cannot hide a later credential assignment.
+    r"""(?i)(?<![\w-])(?=(?P<key>(?:aqara_open_)?"""
+    r"""(?:access[_-]?token|refresh[_-]?token|app[_-]?key)|"""
     r"""client[_-]?secret|auth[_-]?code|signature|sign)["']?\s*[:=]\s*"""
-    r"""(?:"([^"]*)"|'([^']*)'|([^\s,;>&}\]]+))"""
+    r"""(?:"((?:\\[\s\S]|[^"\\])*)"|"""
+    # Accept shell apostrophe splices and repr-style escapes. A final backslash
+    # can also be literal when there is no later closing apostrophe.
+    r"""'((?:'\\''|\\'|\\(?!')|[^'\\])*(?:\\(?='(?:[,;>&}\]]|\s*\Z)))?)'(?!\\'')|"""
+    # With no closing quote, stop at a field separator or the next assignment.
+    r"""["']([^,;>&}\]]*?)(?=[,;>&}\]]|\s+["']?[\w-]+["']?\s*[:=]|\Z)|"""
+    r"""([^\s,;>&}\]]+)))"""
 )
 _known: ContextVar[dict[str, bool] | None] = ContextVar("known_credentials", default=None)
 
