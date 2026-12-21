@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import click
+from click.exceptions import NoArgsIsHelpError
 
 from . import api, config, redaction
 
@@ -32,8 +33,20 @@ class _UsageError(click.UsageError):
 def _safe_usage_error(error: click.UsageError) -> click.UsageError:
     # Build parser diagnostics from the command definition. Click can include
     # raw or repr-quoted argv values in both the message and the exception.
-    if isinstance(error, (_UsageError, _ValidationError)):
+    if isinstance(error, (_UsageError, _ValidationError, NoArgsIsHelpError)):
         return error
+    if isinstance(error, getattr(click.exceptions, "NoSuchCommand", ())):
+        message = "No such command."
+        suggestions = sorted(error.possibilities or ())
+        if len(suggestions) == 1:
+            message += f" Did you mean {suggestions[0]!r}?"
+        elif suggestions:
+            names = ", ".join(repr(name) for name in suggestions)
+            message += f" (Did you mean one of: {names}?)"
+        return click.UsageError(message, error.ctx)
+    if type(error) is click.UsageError and error.message.startswith("No such command "):
+        # Click versions before 8.4 report unknown commands as plain usage errors.
+        return click.UsageError("No such command.", error.ctx)
     if isinstance(error, click.MissingParameter):
         return click.MissingParameter(ctx=error.ctx, param=error.param, param_type=error.param_type)
     if isinstance(error, click.BadParameter):

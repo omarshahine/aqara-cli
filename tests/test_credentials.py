@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.error import URLError
 
 import pytest
+from click import Group
 from click.testing import CliRunner
 
 from aqara_cli import api, config, redaction
@@ -166,7 +167,7 @@ CALL_ARGS = ["call", "example.intent"]
     (CALL_ARGS + [USAGE_JSON], "Unexpected command or arguments"),
     (CALL_ARGS + [USAGE_JSON[:-1]], "Unexpected command or arguments"),
     (CALL_ARGS + [f"--unknown={USAGE_TOKEN}"], "Unknown option"),
-    ([USAGE_TOKEN], "Unexpected command or arguments"),
+    ([USAGE_TOKEN], "No such command."),
 ])
 def test_usage_error_does_not_echo_user_values(args, diagnostic, caplog):
     result = CliRunner().invoke(cli, args)
@@ -179,6 +180,33 @@ def test_usage_error_does_not_echo_user_values(args, diagnostic, caplog):
     assert USAGE_TOKEN not in caplog.text
 
 
+@pytest.mark.parametrize("args", [[], ["auth"], ["room"]])
+def test_group_without_command_preserves_click_help(args, monkeypatch):
+    runner = CliRunner()
+    result = runner.invoke(cli, args, prog_name="aqara")
+    monkeypatch.setattr(cli, "main", Group.main.__get__(cli))
+    baseline = runner.invoke(cli, args, prog_name="aqara")
+
+    assert result.exit_code == baseline.exit_code == 2
+    assert result.stdout == baseline.stdout == ""
+    assert result.stderr == baseline.stderr
+    assert "Commands:" in result.stderr
+
+
+@pytest.mark.parametrize(("args", "typo"), [(["auth"], "set-ap"), ([], "devics")])
+def test_unknown_command_preserves_click_usage_and_suggestions(args, typo, monkeypatch):
+    runner = CliRunner()
+    argv = [*args, typo, USAGE_TOKEN]
+    result = runner.invoke(cli, argv, prog_name="aqara")
+    monkeypatch.setattr(cli, "main", Group.main.__get__(cli))
+    baseline = runner.invoke(cli, argv, prog_name="aqara")
+
+    assert result.exit_code == baseline.exit_code == 2
+    assert result.stdout == baseline.stdout == ""
+    assert result.stderr == baseline.stderr.replace(f"No such command {typo!r}.", "No such command.")
+    assert USAGE_TOKEN not in result.stderr
+
+
 @pytest.mark.parametrize("key", [
     "AQARA_OPEN_ACCESS_TOKEN", "AQARA_OPEN_REFRESH_TOKEN", "AQARA_OPEN_APP_KEY",
 ])
@@ -187,6 +215,14 @@ def test_prefixed_credential_keys_are_redacted_in_free_text(key, template):
     message = template.format(key=key, token=USAGE_TOKEN)
     with redaction.scope():
         assert redaction.redact_text(message) == template.format(key=key, token=redaction.MASK)
+
+
+@pytest.mark.parametrize("key", ["appKey", "AQARA_OPEN_APP_KEY"])
+def test_inline_redaction_masks_json_escaped_credentials(key):
+    quoted_token = json.dumps(f'{USAGE_TOKEN}"synthetic-tail')
+    message = f'"{key}":{quoted_token}'
+    with redaction.scope():
+        assert redaction.redact_text(message) == f'"{key}":"{redaction.MASK}"'
 
 
 def test_complete_file_pair_overrides_stale_environment_and_refreshes_in_process(
