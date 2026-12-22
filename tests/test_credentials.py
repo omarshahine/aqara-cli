@@ -617,6 +617,36 @@ def test_http_status_is_visible_without_http_reason(monkeypatch, fake_app):
     assert_clean(refresh_result.output)
 
 
+def test_scheduled_refresh_creates_private_log_directory(monkeypatch, fake_app):
+    assert list(Path.home().iterdir()) == []
+    log_file = _refresh_log_path()
+    respond(monkeypatch, {"code": 0, "result": PAIR})
+
+    result = CliRunner().invoke(cli, ["refresh", "--scheduled"])
+
+    assert result.exit_code == 0, result.output
+    assert config.load_credentials()["access_token"] == NEW_ACCESS
+    assert json.loads(log_file.read_text())["refreshed"] is True
+    assert stat.S_IMODE(log_file.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+
+
+def test_scheduled_refresh_refuses_symlinked_log_directory(monkeypatch, fake_app, tmp_path):
+    log_file = _refresh_log_path()
+    target = tmp_path / "target"
+    target.mkdir()
+    log_file.parent.parent.mkdir(parents=True)
+    log_file.parent.symlink_to(target, target_is_directory=True)
+    respond(monkeypatch, {"code": 0, "result": PAIR})
+
+    result = CliRunner().invoke(cli, ["refresh", "--scheduled"])
+
+    assert result.exit_code == 1
+    assert "refresh log" in result.stderr
+    assert not config.CREDENTIALS_FILE.exists()
+    assert list(target.iterdir()) == []
+
+
 @pytest.mark.parametrize("problem", ["chmod", "symlink", "fifo"])
 @pytest.mark.parametrize("scheduled", [False, True])
 def test_unusable_log_only_blocks_scheduled_refresh(monkeypatch, fake_app, tmp_path, problem, scheduled):

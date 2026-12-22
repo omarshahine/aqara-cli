@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Direct API calls redact credentials in diagnostics and exceptions while
+  preserving the original response payload.
+- `aqara auth browser-flow` accepts flat token responses with a null result
+  and rejects OAuth and Aqara errors without printing credentials.
+- On macOS, manual refresh warns about an unusable log and still refreshes
+  tokens. Scheduled refresh creates a missing private log directory and
+  refuses symlinked logs and log directories. Run `aqara auth install-refresher`
+  again to update an existing launchd job.
+
 ## [0.3.1] - 2026-12-20
 
 - Redact credentials in command output, API errors, and verbose diagnostics.

@@ -887,8 +887,17 @@ def _open_refresh_log(path, *, create=False, scrub=False):
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     if create:
         flags |= os.O_CREAT
+        path.parent.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.parent.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
     try:
-        fd = os.open(path, flags, 0o600)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(path.name, flags, 0o600, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
     except FileNotFoundError:
         if create:
             raise
@@ -953,7 +962,6 @@ def auth_install_refresher(interval_days, label):
         )
 
     log_file = _refresh_log_path()
-    log_file.parent.mkdir(parents=True, exist_ok=True)
     try:
         with _open_refresh_log(log_file, create=True, scrub=True):
             pass
