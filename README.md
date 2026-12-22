@@ -198,10 +198,13 @@ This writes a launchd plist at
 `aqara refresh` every 5 days (well inside both the 7-day access window and
 the 30-day refresh window). Logs land at
 `~/Library/Logs/aqara-cli/refresh.log` with mode `0600`. Each new line records
-the timestamp, outcome, and expiry or a safe error code and message. When
-upgrading from an older version, reinstalling the refresher or running
-`aqara refresh` on macOS removes legacy log entries that could contain
-earlier tokens. `aqara auth status` shows only current-format summaries.
+the timestamp, outcome, and expiry or a safe error code and message.
+After upgrading, run `aqara auth install-refresher` again so the job opens
+its log securely instead of having launchd redirect output to it. The
+installer and manual refresh both remove legacy log entries that could
+contain earlier tokens. If the log is unusable, manual refresh reports a
+warning and still refreshes the tokens. `aqara auth status` shows only
+current-format summaries.
 
 Check on it any time:
 

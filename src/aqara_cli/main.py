@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -863,28 +865,51 @@ def auth_browser_flow(port, no_save, no_browser):
     if not isinstance(data, dict):
         raise click.ClickException("Aqara returned an unexpected token response.")
     redaction.observe(data)
-    _finish_token_exchange(data.get("result", data), no_save=no_save)
+    code = data.get("code")
+    if code is not None and (type(code) is not int or code != 0):
+        raise api.AqaraError(
+            f"Aqara rejected the token exchange (code={code})."
+            if type(code) is int else "Aqara rejected the token exchange.",
+            code=code,
+        )
+    if data.get("error"):
+        raise click.ClickException("Aqara rejected the token exchange.")
+    result = data.get("result")
+    _finish_token_exchange(data if result is None else result, no_save=no_save)
 
 
 def _refresh_log_path():
     return Path.home() / "Library" / "Logs" / "aqara-cli" / "refresh.log"
 
 
-def _protect_refresh_log(path, *, create=False, scrub=False):
-    access = os.O_RDWR if scrub else os.O_WRONLY
-    flags = access | os.O_NOFOLLOW | os.O_NONBLOCK
+@contextmanager
+def _open_refresh_log(path, *, create=False, scrub=False):
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     if create:
         flags |= os.O_CREAT
+        path.parent.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.parent.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
     try:
-        fd = os.open(path, flags, 0o600)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(path.name, flags, 0o600, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
     except FileNotFoundError:
         if create:
             raise
+        yield None
         return
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("refresh log must be a regular file")
         os.fchmod(fd, 0o600)
         if scrub:
             _scrub_refresh_log(fd)
+        yield fd
     finally:
         os.close(fd)
 
@@ -937,8 +962,11 @@ def auth_install_refresher(interval_days, label):
         )
 
     log_file = _refresh_log_path()
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    _protect_refresh_log(log_file, create=True, scrub=True)
+    try:
+        with _open_refresh_log(log_file, create=True, scrub=True):
+            pass
+    except OSError:
+        raise click.ClickException("Could not secure the refresh log.") from None
 
     plist_dir = Path.home() / "Library" / "LaunchAgents"
     plist_dir.mkdir(parents=True, exist_ok=True)
@@ -956,6 +984,7 @@ def auth_install_refresher(interval_days, label):
     <array>
         <string>{aqara_path}</string>
         <string>refresh</string>
+        <string>--scheduled</string>
     </array>
 
     <!-- Refresh every {interval_days} day(s). Default Aqara token lifetimes
@@ -973,10 +1002,6 @@ def auth_install_refresher(interval_days, label):
     <key>Umask</key>
     <integer>63</integer>
 
-    <key>StandardOutPath</key>
-    <string>{log_file}</string>
-    <key>StandardErrorPath</key>
-    <string>{log_file}</string>
 </dict>
 </plist>
 """
@@ -1039,13 +1064,13 @@ def auth_status():
         check=False, capture_output=True, text=True,
     )
     last_log = ""
-    if log_file.exists():
-        try:
-            _protect_refresh_log(log_file)
-            with log_file.open() as log:
-                last_log = "\n".join(_safe_refresh_tail(log))
-        except Exception:
-            pass
+    try:
+        with _open_refresh_log(log_file) as fd:
+            if fd is not None:
+                with os.fdopen(fd, "rb", closefd=False) as log:
+                    last_log = "\n".join(_safe_refresh_tail(log))
+    except OSError:
+        pass
 
     _json({
         "label": label,
@@ -1103,7 +1128,7 @@ def _parse_refresh_summary(line):
 
 
 def _scrub_refresh_log(fd):
-    """Remove legacy data in place, including from launchd's open log file."""
+    """Remove legacy data in place while holding the log lock."""
     import fcntl
 
     with os.fdopen(fd, "r+b", closefd=False) as log:
@@ -1134,33 +1159,61 @@ def _safe_refresh_tail(lines):
     )
 
 
-@cli.command()
-@click.option("-v", "--verbose", is_flag=True)
-def refresh(verbose):
-    """Refresh and save the tokens. Print a timestamped status summary."""
+def _refresh_record(verbose):
     record = {"timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     try:
-        if sys.platform == "darwin":
-            _protect_refresh_log(_refresh_log_path(), scrub=True)
         resp = api.refresh_access_token(verbose=verbose)
     except Exception as exc:
         if isinstance(exc, api.AqaraHTTPError):
             message = exc.summary
         else:
             message = str(exc) if isinstance(exc, api.AqaraError) else "refresh failed"
-        _json({
+        return {
             **record,
             "refreshed": False,
             "error_code": exc.code if isinstance(exc, api.AqaraError) else None,
             "error_message": message if message in _REFRESH_MESSAGES else "refresh failed",
-        })
-        raise click.exceptions.Exit(1) from None
+        }
     expires_in = resp["result"].get("expiresIn")
-    _json({
+    return {
         **record,
         "refreshed": True,
         "expires_in": expires_in if type(expires_in) is int else None,
-    })
+    }
+
+
+@cli.command()
+@click.option("-v", "--verbose", is_flag=True)
+@click.option("--scheduled", is_flag=True, hidden=True)
+def refresh(verbose, scheduled):
+    """Refresh and save the tokens. Print a timestamped status summary."""
+    if scheduled:
+        import fcntl
+
+        try:
+            with _open_refresh_log(_refresh_log_path(), create=True, scrub=True) as fd:
+                record = _refresh_record(verbose)
+                with os.fdopen(fd, "ab", closefd=False) as log:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    try:
+                        log.seek(0, os.SEEK_END)
+                        log.write((redaction.dumps(record) + "\n").encode())
+                        log.flush()
+                    finally:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            raise click.ClickException("Could not write to the private refresh log.") from None
+    else:
+        if sys.platform == "darwin":
+            try:
+                with _open_refresh_log(_refresh_log_path(), scrub=True):
+                    pass
+            except OSError:
+                click.echo("Warning: Could not secure the refresh log.", err=True)
+        record = _refresh_record(verbose)
+        _json(record)
+    if not record["refreshed"]:
+        raise click.exceptions.Exit(1)
 
 
 if __name__ == "__main__":

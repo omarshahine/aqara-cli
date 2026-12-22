@@ -1,8 +1,13 @@
 import json
+import os
 import plistlib
 import stat
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from contextvars import copy_context
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from urllib.error import URLError
 
 import pytest
@@ -107,6 +112,80 @@ def test_api_error_redacts_tokens_in_message_and_nested_details(monkeypatch, fak
     assert result.exit_code == 1
     assert "denied" in result.stderr
     assert_clean(result.output)
+
+
+def test_direct_call_redacts_diagnostics_and_preserves_payload(monkeypatch, fake_app, capsys):
+    echo = " ".join(SECRETS)
+    payload = {"code": 42, "message": echo, "result": {**PAIR, "sign": SIGNATURE}}
+    respond(monkeypatch, payload)
+
+    result = api.call("example.intent", {
+        "appKey": APP_KEY, "refreshToken": OLD_REFRESH, "echo": f"{APP_KEY} {OLD_ACCESS} {OLD_REFRESH} {SIGNATURE}",
+    }, verbose=True)
+
+    assert result == payload
+    diagnostics = capsys.readouterr().err
+    assert "POST " in diagnostics
+    assert_clean(diagnostics)
+    with pytest.raises(api.AqaraError) as error:
+        api.ensure_ok(result)
+    assert error.value.code == 42
+    assert_clean(str(error.value))
+
+
+def test_direct_refresh_keeps_payload_and_redacts_verbose_request(monkeypatch, fake_app, capsys):
+    payload = {"code": 0, "result": PAIR}
+    respond(monkeypatch, payload)
+
+    assert api.refresh_access_token(verbose=True) == payload
+    output = capsys.readouterr().err
+    assert "POST " in output
+    assert_clean(output)
+    assert config.load_credentials()["refresh_token"] == NEW_REFRESH
+
+
+@pytest.mark.parametrize("scope", [nullcontext, redaction.scope])
+def test_direct_typed_call_keeps_credentials_through_nested_validation(monkeypatch, fake_app, scope):
+    code = "example-private-code"
+    respond(monkeypatch, {"code": 42, "message": f"denied {code} {SIGNATURE} {APP_KEY}"})
+
+    with scope():
+        with pytest.raises(api.AqaraError) as error:
+            api.exchange_auth_code("example-account", code)
+        assert "denied [redacted] [redacted] [redacted]" in str(error.value)
+
+
+def test_concurrent_direct_calls_have_independent_scopes(monkeypatch, fake_app):
+    first_ready = Event()
+    second_finished = Event()
+    credential = "example-first-call-only"
+
+    def request(req, **kwargs):
+        if json.loads(req.data)["intent"] == "example.first":
+            first_ready.set()
+            assert second_finished.wait(5)
+        return BytesIO(b'{"code":0}')
+
+    def first_call():
+        api.call("example.first", {"appKey": credential})
+        return redaction.redact_text(credential)
+
+    def second_call():
+        assert first_ready.wait(5)
+        try:
+            with pytest.raises(api.AqaraError) as error:
+                api.ensure_ok({"code": 42, "message": credential, "refreshToken": OLD_REFRESH})
+            assert credential in str(error.value)
+            assert OLD_REFRESH not in str(error.value)
+        finally:
+            second_finished.set()
+
+    monkeypatch.setattr(api, "urlopen", request)
+    with redaction.scope(), ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(copy_context().run, first_call)
+        pool.submit(copy_context().run, second_call).result(timeout=10)
+        assert first.result(timeout=10) == redaction.MASK
+        assert redaction.redact_text(credential) == credential
 
 
 def test_network_error_does_not_echo_transport_exception(monkeypatch, fake_app):
@@ -375,22 +454,25 @@ def test_launchd_log_only_has_summary(monkeypatch, tmp_path, fake_app, payload, 
     installed = CliRunner().invoke(cli, ["auth", "install-refresher"])
     assert installed.exit_code == 0, installed.output
     plist = plistlib.loads(Path(json.loads(installed.stdout)["plist_path"]).read_bytes())
-    assert plist["StandardOutPath"] == plist["StandardErrorPath"] == str(log_file)
+    assert "StandardOutPath" not in plist
+    assert "StandardErrorPath" not in plist
     assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
     assert log_file.read_text() == ""
 
+    # A replaced log must be secured again at run time.
+    log_file.chmod(0o644)
     respond(monkeypatch, payload)
     refreshed = CliRunner().invoke(cli, plist["ProgramArguments"][1:])
     assert refreshed.exit_code == code
     assert refreshed.stderr == ""
-    assert_clean(refreshed.stdout)
-    with log_file.open("a") as log:
-        log.write(refreshed.stdout + refreshed.stderr)
+    assert refreshed.stdout == ""
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+    assert_clean(log_file.read_text())
     status = CliRunner().invoke(cli, ["auth", "status"])
     assert status.exit_code == 0, status.output
     assert_clean(status.output)
     summary = json.loads(json.loads(status.stdout)["log_tail"])
-    assert summary == json.loads(refreshed.stdout)
+    assert summary == json.loads(log_file.read_text())
     if code == 0:
         assert set(summary) == {"timestamp", "refreshed", "expires_in"}
         assert summary["expires_in"] == 3600
@@ -400,7 +482,7 @@ def test_launchd_log_only_has_summary(monkeypatch, tmp_path, fake_app, payload, 
         assert summary["error_code"] == (payload["code"] or None)
 
 
-@pytest.mark.parametrize("shape", ["flat", "nested", "malformed"])
+@pytest.mark.parametrize("shape", ["flat", "flat-null", "nested", "malformed", "server-error", "oauth-error"])
 @pytest.mark.parametrize("no_save", [False, True])
 def test_browser_flow_redacts_response(monkeypatch, fake_app, shape, no_save):
     from http import server
@@ -432,6 +514,12 @@ def test_browser_flow_redacts_response(monkeypatch, fake_app, shape, no_save):
         "openId": f"echo {NEW_REFRESH} {APP_KEY}",
     }
     payload = token_result if shape == "flat" else {"result": token_result}
+    if shape == "flat-null":
+        payload = {**token_result, "result": None}
+    elif shape == "server-error":
+        payload = {**token_result, "result": None, "code": 42, "message": " ".join(SECRETS)}
+    elif shape == "oauth-error":
+        payload = {**token_result, "error": "invalid_grant", "error_description": " ".join(SECRETS)}
     raw = " ".join(SECRETS).encode() if shape == "malformed" else json.dumps(payload).encode()
     monkeypatch.setattr(server, "HTTPServer", FakeServer)
     monkeypatch.setattr("webbrowser.open", open_browser)
@@ -439,7 +527,11 @@ def test_browser_flow_redacts_response(monkeypatch, fake_app, shape, no_save):
     args = ["auth", "browser-flow"] + (["--no-save"] if no_save else [])
     result = CliRunner().invoke(cli, args)
     assert_clean(result.stderr)
-    if shape == "malformed":
+    if shape in {"malformed", "server-error", "oauth-error"}:
+        if shape == "server-error":
+            assert "code=42" in result.stderr
+        if shape == "oauth-error":
+            assert "rejected" in result.stderr
         assert result.exit_code == 1
         assert_clean(result.stdout)
         assert not config.CREDENTIALS_FILE.exists()
@@ -523,6 +615,74 @@ def test_http_status_is_visible_without_http_reason(monkeypatch, fake_app):
     assert summary["error_code"] == 503
     assert summary["error_message"] == api.AqaraHTTPError.summary
     assert_clean(refresh_result.output)
+
+
+def test_scheduled_refresh_creates_private_log_directory(monkeypatch, fake_app):
+    assert list(Path.home().iterdir()) == []
+    log_file = _refresh_log_path()
+    respond(monkeypatch, {"code": 0, "result": PAIR})
+
+    result = CliRunner().invoke(cli, ["refresh", "--scheduled"])
+
+    assert result.exit_code == 0, result.output
+    assert config.load_credentials()["access_token"] == NEW_ACCESS
+    assert json.loads(log_file.read_text())["refreshed"] is True
+    assert stat.S_IMODE(log_file.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+
+
+def test_scheduled_refresh_refuses_symlinked_log_directory(monkeypatch, fake_app, tmp_path):
+    log_file = _refresh_log_path()
+    target = tmp_path / "target"
+    target.mkdir()
+    log_file.parent.parent.mkdir(parents=True)
+    log_file.parent.symlink_to(target, target_is_directory=True)
+    respond(monkeypatch, {"code": 0, "result": PAIR})
+
+    result = CliRunner().invoke(cli, ["refresh", "--scheduled"])
+
+    assert result.exit_code == 1
+    assert "refresh log" in result.stderr
+    assert not config.CREDENTIALS_FILE.exists()
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.parametrize("problem", ["chmod", "symlink", "fifo"])
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_unusable_log_only_blocks_scheduled_refresh(monkeypatch, fake_app, tmp_path, problem, scheduled):
+    monkeypatch.setattr("sys.platform", "darwin")
+    log_file = _refresh_log_path()
+    log_file.parent.mkdir(parents=True)
+    target = tmp_path / "untouched"
+    if problem == "chmod":
+        log_file.touch()
+
+        def fail_chmod(fd, mode):
+            raise PermissionError("synthetic chmod failure")
+
+        monkeypatch.setattr(os, "fchmod", fail_chmod)
+    elif problem == "symlink":
+        target.write_text("untouched")
+        target.chmod(0o644)
+        log_file.symlink_to(target)
+    else:
+        os.mkfifo(log_file)
+
+    respond(monkeypatch, {"code": 0, "result": PAIR})
+    args = ["refresh", "--scheduled"] if scheduled else ["refresh"]
+    result = CliRunner().invoke(cli, args)
+
+    assert "refresh log" in result.stderr
+    if scheduled:
+        assert result.exit_code == 1
+        assert not config.CREDENTIALS_FILE.exists()
+    else:
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["refreshed"] is True
+        assert config.load_credentials()["access_token"] == NEW_ACCESS
+    if problem == "symlink":
+        assert target.read_text() == "untouched"
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
 
 
 def test_first_safe_refresh_scrubs_legacy_log_and_retains_safe_records(monkeypatch, tmp_path, fake_app):
