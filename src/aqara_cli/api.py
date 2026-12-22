@@ -212,6 +212,7 @@ def _is_token_expired(resp: dict) -> bool:
     return any(frag in msg for frag in EXPIRED_TOKEN_MSG_FRAGMENTS)
 
 
+@redaction.ensure_scope()
 def refresh_access_token(*, verbose: bool = False) -> dict:
     """Refresh the access token and persist the effective token pair."""
     from . import config as _config
@@ -247,6 +248,7 @@ def refresh_access_token(*, verbose: bool = False) -> dict:
     return resp
 
 
+@redaction.ensure_scope()
 def call(
     intent: str,
     data: dict[str, Any] | None = None,
@@ -286,14 +288,21 @@ def call(
     return resp
 
 
+@redaction.ensure_scope()
 def ensure_ok(resp: dict, action: str = "call") -> dict:
     """Raise AqaraError if ``resp`` has a non-zero code; otherwise return it."""
     redaction.observe(resp)
     code = resp.get("code")
     if code != 0:
+        _load_env()
         msg = resp.get("msgDetails") or resp.get("message") or "(no message)"
         raise AqaraError(f"{action} failed: code={code} msg={redaction.redact(msg)!r}", code=code)
     return resp
+
+
+@redaction.ensure_scope()
+def _checked_call(intent, data, action, *, verbose):
+    return ensure_ok(call(intent, data, verbose=verbose), action)
 
 
 # ---------------------------------------------------------------------------
@@ -324,13 +333,11 @@ def request_auth_code(
     This call requires AppId/AppKey/KeyId to be set but does NOT require an
     existing access token.
     """
-    return ensure_ok(
-        call(
-            "config.auth.getAuthCode",
-            {"account": account, "accountType": account_type, "accessTokenValidity": validity},
-            verbose=verbose,
-        ),
+    return _checked_call(
+        "config.auth.getAuthCode",
+        {"account": account, "accountType": account_type, "accessTokenValidity": validity},
         "request_auth_code",
+        verbose=verbose,
     )
 
 
@@ -350,58 +357,57 @@ def exchange_auth_code(
     The caller is responsible for persisting the returned tokens (export
     them, write to a secret manager, etc.).
     """
-    return ensure_ok(
-        call(
-            "config.auth.getToken",
-            {"authCode": auth_code, "account": account, "accountType": account_type},
-            verbose=verbose,
-        ),
+    return _checked_call(
+        "config.auth.getToken",
+        {"authCode": auth_code, "account": account, "accountType": account_type},
         "exchange_auth_code",
+        verbose=verbose,
     )
 
 
 def query_homes(*, verbose: bool = False) -> list[dict]:
     """List top-level positions (homes)."""
-    resp = ensure_ok(
-        call("query.position.info", {"pageNum": 1, "pageSize": 50}, verbose=verbose),
+    resp = _checked_call(
+        "query.position.info", {"pageNum": 1, "pageSize": 50},
         "query_homes",
+        verbose=verbose,
     )
     return (resp.get("result") or {}).get("data") or []
 
 
 def query_rooms(home_position_id: str, *, verbose: bool = False) -> list[dict]:
     """List rooms (sub-positions) under a given home."""
-    resp = ensure_ok(
-        call(
-            "query.position.info",
-            {"parentPositionId": home_position_id, "pageNum": 1, "pageSize": 200},
-            verbose=verbose,
-        ),
+    resp = _checked_call(
+        "query.position.info",
+        {"parentPositionId": home_position_id, "pageNum": 1, "pageSize": 200},
         "query_rooms",
+        verbose=verbose,
     )
     return (resp.get("result") or {}).get("data") or []
 
 
 def query_devices(*, verbose: bool = False) -> list[dict]:
     """List every device the credentials can see (across all homes)."""
-    resp = ensure_ok(call("query.device.info", {}, verbose=verbose), "query_devices")
+    resp = _checked_call("query.device.info", {}, "query_devices", verbose=verbose)
     return (resp.get("result") or {}).get("data") or []
 
 
 def query_device_status(did: str, *, verbose: bool = False) -> list[dict]:
     """Query the current status of a device by ``did``."""
-    resp = ensure_ok(
-        call("query.resource.value", {"resources": [{"subjectId": did}]}, verbose=verbose),
+    resp = _checked_call(
+        "query.resource.value", {"resources": [{"subjectId": did}]},
         "query_device_status",
+        verbose=verbose,
     )
     return (resp.get("result") or []) if isinstance(resp.get("result"), list) else []
 
 
 def rename_device(did: str, name: str, *, verbose: bool = False) -> dict:
     """Rename an Aqara device (intent: ``config.device.name``)."""
-    return ensure_ok(
-        call("config.device.name", {"did": did, "name": name}, verbose=verbose),
+    return _checked_call(
+        "config.device.name", {"did": did, "name": name},
         "rename_device",
+        verbose=verbose,
     )
 
 
@@ -412,13 +418,11 @@ def move_device(did: str, position_id: str, *, verbose: bool = False) -> dict:
     singular ``did``. Calling with ``did`` returns ``code=302, msg='Param
     not valid: dids 不能为空'``.
     """
-    return ensure_ok(
-        call(
-            "config.device.position",
-            {"dids": [did], "positionId": position_id},
-            verbose=verbose,
-        ),
+    return _checked_call(
+        "config.device.position",
+        {"dids": [did], "positionId": position_id},
         "move_device",
+        verbose=verbose,
     )
 
 
@@ -428,25 +432,21 @@ def rename_position(position_id: str, name: str, *, verbose: bool = False) -> di
     Uses ``config.position.update`` — the seemingly-named
     ``config.position.name`` intent returns 403 in practice.
     """
-    return ensure_ok(
-        call(
-            "config.position.update",
-            {"positionId": position_id, "positionName": name},
-            verbose=verbose,
-        ),
+    return _checked_call(
+        "config.position.update",
+        {"positionId": position_id, "positionName": name},
         "rename_position",
+        verbose=verbose,
     )
 
 
 def create_position(name: str, parent_position_id: str, *, verbose: bool = False) -> dict:
     """Create a new room under ``parent_position_id`` (typically a home id)."""
-    return ensure_ok(
-        call(
-            "config.position.create",
-            {"positionName": name, "parentPositionId": parent_position_id},
-            verbose=verbose,
-        ),
+    return _checked_call(
+        "config.position.create",
+        {"positionName": name, "parentPositionId": parent_position_id},
         "create_position",
+        verbose=verbose,
     )
 
 
@@ -457,23 +457,26 @@ def delete_position(position_id: str, *, verbose: bool = False) -> dict:
     Note: ``config.position.delete`` takes singular ``positionId``. Calling
     with the natural-looking plural ``positionIds: [list]`` returns 302.
     """
-    return ensure_ok(
-        call("config.position.delete", {"positionId": position_id}, verbose=verbose),
+    return _checked_call(
+        "config.position.delete", {"positionId": position_id},
         "delete_position",
+        verbose=verbose,
     )
 
 
 def query_scenes(*, verbose: bool = False) -> list[dict]:
     """List scenes."""
-    resp = ensure_ok(
-        call("query.scene.listByPositionId", {"positionId": ""}, verbose=verbose),
+    resp = _checked_call(
+        "query.scene.listByPositionId", {"positionId": ""},
         "query_scenes",
+        verbose=verbose,
     )
     return (resp.get("result") or {}).get("data") or []
 
 
 def run_scene(scene_id: str, *, verbose: bool = False) -> dict:
-    return ensure_ok(
-        call("config.scene.run", {"sceneId": scene_id}, verbose=verbose),
+    return _checked_call(
+        "config.scene.run", {"sceneId": scene_id},
         "run_scene",
+        verbose=verbose,
     )

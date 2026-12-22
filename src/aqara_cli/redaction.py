@@ -36,6 +36,16 @@ def scope():
         _known.reset(token)
 
 
+@contextmanager
+def ensure_scope():
+    """Reuse the caller's scope or create one for a standalone operation."""
+    if _known.get() is None:
+        with scope():
+            yield
+    else:
+        yield
+
+
 def _normalize(key: str) -> str:
     return re.sub(r"[^a-z0-9]", "", key.lower())
 
@@ -46,11 +56,18 @@ def secret_key(key: str) -> bool:
 
 def remember(*values: object, private: bool = False) -> None:
     known = _known.get()
-    if known is not None:
-        for value in values:
-            if isinstance(value, str) and value and value != MASK:
-                for variant in (value, quote(value, safe=""), quote_plus(value)):
-                    known[variant] = private or known.get(variant, False)
+    if known is None:
+        return
+    updates = {
+        variant: private or known.get(variant, False)
+        for value in values
+        if isinstance(value, str) and value and value != MASK
+        for variant in (value, quote(value, safe=""), quote_plus(value))
+        if variant not in known or (private and not known[variant])
+    }
+    if updates:
+        # Copied contexts can inherit a scope without sharing later updates.
+        _known.set(known | updates)
 
 
 def observe(value: object, *, secret: bool = False, private: bool = False) -> None:

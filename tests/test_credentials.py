@@ -2,8 +2,9 @@ import json
 import os
 import plistlib
 import stat
-from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from contextvars import copy_context
 from io import BytesIO
 from pathlib import Path
 from threading import Event
@@ -132,6 +133,17 @@ def test_direct_call_redacts_diagnostics_and_preserves_payload(monkeypatch, fake
     assert_clean(str(error.value))
 
 
+def test_direct_refresh_keeps_payload_and_redacts_verbose_request(monkeypatch, fake_app, capsys):
+    payload = {"code": 0, "result": PAIR}
+    respond(monkeypatch, payload)
+
+    assert api.refresh_access_token(verbose=True) == payload
+    output = capsys.readouterr().err
+    assert "POST " in output
+    assert_clean(output)
+    assert config.load_credentials()["refresh_token"] == NEW_REFRESH
+
+
 @pytest.mark.parametrize("scope", [nullcontext, redaction.scope])
 def test_direct_typed_call_keeps_credentials_through_nested_validation(monkeypatch, fake_app, scope):
     code = "example-private-code"
@@ -155,9 +167,8 @@ def test_concurrent_direct_calls_have_independent_scopes(monkeypatch, fake_app):
         return BytesIO(b'{"code":0}')
 
     def first_call():
-        with redaction.scope():
-            api.call("example.first", {"appKey": credential})
-            return redaction.redact_text(credential)
+        api.call("example.first", {"appKey": credential})
+        return redaction.redact_text(credential)
 
     def second_call():
         assert first_ready.wait(5)
@@ -170,10 +181,11 @@ def test_concurrent_direct_calls_have_independent_scopes(monkeypatch, fake_app):
             second_finished.set()
 
     monkeypatch.setattr(api, "urlopen", request)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(first_call)
-        pool.submit(second_call).result(timeout=10)
+    with redaction.scope(), ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(copy_context().run, first_call)
+        pool.submit(copy_context().run, second_call).result(timeout=10)
         assert first.result(timeout=10) == redaction.MASK
+        assert redaction.redact_text(credential) == credential
 
 
 def test_network_error_does_not_echo_transport_exception(monkeypatch, fake_app):
@@ -442,22 +454,25 @@ def test_launchd_log_only_has_summary(monkeypatch, tmp_path, fake_app, payload, 
     installed = CliRunner().invoke(cli, ["auth", "install-refresher"])
     assert installed.exit_code == 0, installed.output
     plist = plistlib.loads(Path(json.loads(installed.stdout)["plist_path"]).read_bytes())
-    assert plist["StandardOutPath"] == plist["StandardErrorPath"] == str(log_file)
+    assert "StandardOutPath" not in plist
+    assert "StandardErrorPath" not in plist
     assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
     assert log_file.read_text() == ""
 
+    # A replaced log must be secured again at run time.
+    log_file.chmod(0o644)
     respond(monkeypatch, payload)
     refreshed = CliRunner().invoke(cli, plist["ProgramArguments"][1:])
     assert refreshed.exit_code == code
     assert refreshed.stderr == ""
-    assert_clean(refreshed.stdout)
-    with log_file.open("a") as log:
-        log.write(refreshed.stdout + refreshed.stderr)
+    assert refreshed.stdout == ""
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+    assert_clean(log_file.read_text())
     status = CliRunner().invoke(cli, ["auth", "status"])
     assert status.exit_code == 0, status.output
     assert_clean(status.output)
     summary = json.loads(json.loads(status.stdout)["log_tail"])
-    assert summary == json.loads(refreshed.stdout)
+    assert summary == json.loads(log_file.read_text())
     if code == 0:
         assert set(summary) == {"timestamp", "refreshed", "expires_in"}
         assert summary["expires_in"] == 3600
@@ -611,6 +626,7 @@ def test_unusable_log_only_blocks_scheduled_refresh(monkeypatch, fake_app, tmp_p
     target = tmp_path / "untouched"
     if problem == "chmod":
         log_file.touch()
+
         def fail_chmod(fd, mode):
             raise PermissionError("synthetic chmod failure")
 
